@@ -1,38 +1,122 @@
 # Custroll
 
-Custroll is a self-hosted AI bridge that lets AI agents control your **Android 11+ phone** and **Windows 10/11 PC** through a private 8-character pairing code, with built-in **Two-Factor Authentication (2FA)**, **REST API**, **Streamable HTTP MCP**, and an interactive Web Control UI.
+Custroll is an open-source, self-hosted AI bridge that lets AI agents observe and control your **Android 11+ phone** and **Windows 10/11 PC** safely through a private, per-device 8-character pairing code.
+
+It combines an accessibility-first automation engine, real-time **Two-Factor Authentication (2FA)**, **incoming agent voice calls with scheduling**, a **two-way auto-deleting file relay**, live notification and toast reading, and three agent interfaces: a **Streamable HTTP MCP server**, a full **REST API**, and an **interactive Web Control Panel**.
 
 ---
 
-## Features
+## How Custroll Works
 
-- **Per-Device Isolated 8-Character Codes**: Each device generates its own private pairing code and ready-to-copy agent prompt, with one-click rotation.
-- **Two-Factor Authentication Enabled by Default**: Every login attempt using your pairing code sends an immediate notification to the target device (Android or Windows) showing IP address, geolocation, client, and endpoint, with four choices:
-  - **Allow Once**
-  - **Allow Always**
-  - **Allow for a Certain Time** (Minutes, Hours, Days, or Weeks — also informs the agent of remaining time before disconnect)
-  - **Deny**
-- **Accessibility-First Automation**:
-  - **Android**: Native Accessibility Service with Material Design 3 + Material You UI, Xiaomi/HyperOS keep-alive protection, R8-minified ~1.6 MB APK, and screenshot coordinate-grid fallback.
-  - **Windows**: Hybrid UIA3 + MSAA/IAccessible tree engine, system tray background mode, and screenshot coordinate-grid fallback.
-- **REST API + MCP Server**: Works with any HTTP/curl agent (`/api/*`, `/agent-guide`) as well as MCP clients (`/mcp/`).
-- **Agent Voice Calls & File Relay**: Ring the device like an incoming call to speak TTS or play audio, and transfer files via an auto-deleting server relay.
-- **GitHub Releases Auto-Updater**: Both the Android and Windows apps check for and download updates directly from GitHub Releases.
+Custroll runs in three parts:
+
+1. **Self-Hosted Bridge Server (Python / FastAPI)** — Runs on your own Linux VPS or local machine. It accepts persistent WebSocket connections (`/ws/device`) from your Android and Windows devices, enforces per-code isolation and 2FA approval, relays files and scheduled calls, and exposes REST, MCP, and browser control endpoints to your AI agents.
+2. **Android Client (`custroll.apk`)** — Connects over WebSocket using Android's Accessibility Service (plus optional Notification Listener) to read merged multi-window UI trees, perform semantic clicks, typing, and complex touch gestures, answer incoming agent calls, and approve 2FA login prompts.
+3. **Windows Client (`Custroll.exe`)** — Connects over WebSocket using a native NVDA-inspired hybrid UI Automation v3 (UIA3) and MSAA (`IAccessible`) engine, runs quietly in the system tray, receives incoming agent calls, and approves 2FA login prompts.
+
+No private third-party server is hardcoded anywhere in Custroll. You host your own server, enter its URL in the app, and receive app updates directly from GitHub Releases.
+
+---
+
+## Complete Feature Reference
+
+### 1. Per-Device Pairing Codes and Isolation
+- **Automatic 8-character codes**: Each Android or Windows device automatically generates its own private 8-character alphanumeric pairing code and a ready-to-copy **Agent Prompt** containing your browser control link, REST endpoints, and MCP configuration.
+- **One-click code rotation**: Rotate your pairing code anytime from the app. Rotating immediately revokes the old code, updates the agent prompt, preserves your 2FA preference, and clears old trusted IPs.
+- **Multi-device targeting**: Connect multiple devices under a code if needed and target a specific device with `device_id`.
+- **Reverse-proxy rate limiting**: Protects pairing endpoints against brute-force attempts per client IP (`X-Forwarded-For` and `X-Real-IP` headers are trusted only from loopback proxies).
+
+### 2. Two-Factor Authentication (2FA)
+- **Enabled by default for security**: New installs on both Android and Windows start with 2FA enabled so no agent can access your device without your explicit approval. You can toggle it off optionally in Settings.
+- **Immediate device-specific notifications**: Whenever an agent or browser tries to use your code, the server pushes a real-time login alert over WebSocket directly to the target device (Android high-priority notification + approval screen; Windows system tray alert + in-app banner + approval window).
+- **Full login context**: Every prompt shows the caller's IP address, resolved GeoIP location, client User-Agent, requested endpoint, and remaining approval countdown.
+- **Four approval choices**:
+  - **Allow Once** — Approves that single request only.
+  - **Allow Always** — Permanently trusts that client IP for the current code.
+  - **Allow for a Certain Time** — Opens a duration picker where you enter a number and select **Minutes**, **Hours**, **Days**, or **Weeks** (up to 365 days). While active, Custroll also informs the agent how much time remains before access expires (attached to REST responses, `/agent-guide`, `GET /api/2fa/status`, and MCP tool outputs).
+  - **Deny** — Rejects the request immediately (`HTTP 403`).
+- **Clear Saved Approvals**: Available in Settings whenever saved approvals exist, with confirmation and completion dialogs.
+
+### 3. Accessibility-First Observation and Staleness Guard
+- **Android multi-window Accessibility Tree**: Merges all interactive windows — foreground app, system permission dialogs, package installer, on-screen keyboard (IME), and notification shade — into a clean, token-efficient text or JSON tree (`GET /api/screen`, `GET /api/tree`, `GET /api/find`), with bidirectional text stripping, stable element `key`s, scroll extent indicators (`more_below` / `more_above`), and focus/keyguard/IME state.
+- **Windows hybrid UIA3 + MSAA engine**: Zero-dependency native COM UI Automation v3 (`CUIAutomation8`) combined with selective MSAA (`oleacc.dll` `IAccessible`) fallback. Automatically wakes lazy accessibility providers in Chromium, Electron, Firefox, WebView2, Qt, wxWidgets, and Java apps via `WM_GETOBJECT`, uses single-IPC bulk `CacheRequest` snapshots with leaf-role skipping, and enforces per-window time budgets for fast ~20–180 ms reads.
+- **Strict `tree_generation` staleness enforcement**: Every screen observation returns an incrementing `tree_generation` counter. Write endpoints (`click`, `tap`, `type`, `paste`, `key`, `swipe`, `hold_and_drag`, `gesture`, `action`, `open_url`, `batch`) verify `tree_generation` before executing and return `HTTP 409 stale_node` if the UI changed underneath the agent, preventing misclicks.
+
+### 4. Screenshot Fallback and Raw-Pixel Coordinate Grid
+- **Visual fallback for custom or sparse UIs**: When an app exposes few or no accessibility nodes (games, canvas apps, custom toolbars), `GET /api/screenshot` captures the screen as WebP, JPEG, or PNG with optional scaling (`scale`) and cropping (`region=x,y,w,h`).
+- **Labeled coordinate grid by default**: Passing `grid=true` (default) overlays a labeled raw-pixel coordinate grid directly onto the image so vision models can read exact `(x, y)` coordinates without scaling math or guessing.
+- **Flexible coordinate spaces on tap**: `POST /api/tap` accepts `raw` device pixels (matching the grid labels), `image` coordinates (automatically scaled and region-offset from the last screenshot), or `normalized` coordinates (`0..1000` or `0..1`).
+- **Inline verification thumbnails**: Any write action can pass `"thumbnail": true` to receive a lightweight post-action thumbnail (including a red crosshair marker on `/api/tap`).
+
+### 5. Input, Gestures, Clipboard, Navigation, Waits, and Batching
+- **Semantic clicking**: `POST /api/click` targets elements by stable `key`, `text` (with optional `index`, `exact`, `filter`, and `package` scoping), or `node_id` + `window_id`, supporting both click and long-click with automatic semantic-to-coordinate fallback.
+- **Verified text entry**: `POST /api/type` runs a verified fallback chain — native `ACTION_SET_TEXT` / UIA `ValuePattern` with read-back (and length-only verification for password fields), falling back to Clipboard + Paste and IME key-node clicking, or returning an explicit `HTTP 422 input_rejected` error.
+- **Clipboard management**: Read (`GET /api/clipboard`), write (`POST /api/clipboard`), paste (`POST /api/paste`), and clear (`DELETE /api/clipboard`) clipboard contents so secrets never linger.
+- **Advanced touch and pointer gestures**:
+  - `POST /api/swipe` — Straight swipes with configurable duration.
+  - `POST /api/hold_and_drag` — Press down, hold, and drag smoothly without lifting (ideal for drag-and-drop or voice-note lock gestures).
+  - `POST /api/gesture` — Multi-point continuous finger paths or simultaneous multi-finger strokes (such as pinch-to-zoom).
+  - `POST /api/scroll_until` — Automatically scrolls up or down until a matching element appears or the end of the list is reached.
+- **Keyboard, apps, files, and deep links**:
+  - `POST /api/key` — Single keys (`ENTER`, `BACK`, `HOME`, `RECENTS`, `ESC`, `TAB`) and modifier combos (`["CTRL", "C"]`).
+  - `POST /api/action` — System actions (`home`, `back`, `recents`, `notifications`, `quick_settings`, `scroll_down`, `scroll_up`).
+  - `POST /api/launch` — Launch apps by package name or display label.
+  - `POST /api/open` and `POST /api/open_url` — Open downloaded files or URLs/deep links (`https://`, `tel:`, `mailto:`, app schemes) using the OS handler.
+  - `POST /api/force-stop` and `POST /api/reset` — Stop stuck apps or dismiss transient shades and return Home.
+- **Deterministic waits (`GET /api/wait`)**: Replace fixed sleeps with event-driven waits for `idle`, `text`, `text_gone`, `screen_change`, `package`, `notification`, or `toast`.
+- **Single-round-trip batching (`POST /api/batch`)**: Execute an ordered sequence of operations (`launch`, `wait`, `click`, `tap`, `type`, `clipboard`, `paste`, `key`, `swipe`, `action`) atomically on-device with optional `stop_on_failure`.
+
+### 6. Incoming Agent Voice Calls and Call Scheduling
+- **Real incoming-call experience**: AI agents can ring your Android phone or Windows PC like a real phone call (`POST /api/call`, `POST /api/call/audio`, or MCP `call_user`) when a long task finishes, an alert fires, or a reminder is due.
+- **Audio playback and Text-to-Speech**: When you answer, Custroll plays an agent-provided audio file (multipart upload, base64, or URL) or speaks the agent's text message aloud using native TTS with configurable language, speech rate, **Replay**, and optional auto-hang-up.
+- **Platform-native call UI**:
+  - **Android**: Full-screen `IncomingCallActivity` with lock-screen wake, ringtone, vibration, and Answer / Decline / Replay / Hang Up controls.
+  - **Windows**: Topmost `IncomingCallForm` + system tray alert with accessible keyboard shortcuts (`Enter` to Answer, `Esc` to Decline or Hang Up, `R` to Replay).
+- **Scheduled calls (up to 7 days ahead)**: Schedule calls via `delay_seconds` or an ISO-8601 / Unix epoch `at` timestamp, list scheduled and recent calls (`GET /api/calls`), and cancel scheduled calls or hang up active calls (`DELETE /api/calls/{call_id}`). Staged audio files are automatically deleted from the server after delivery or cancellation.
+
+### 7. Two-Way Auto-Deleting File Relay
+- **Send files to your device**: Upload via multipart (`POST /api/files/upload`), base64 (`POST /api/files/upload_base64`), or MCP `send_file_to_phone`. Files are saved into `Downloads/Custroll/` on Android or Windows.
+- **Browse and pull files from your device**: List files in Downloads (`GET /api/files/list`) and pull files back to the agent (`POST /api/files/pull` or MCP `pull_file_from_phone`).
+- **Zero persistent file storage on server**: Relayed files live briefly in an owner-isolated temporary cache, are deleted immediately upon delivery, and auto-expire after 5 minutes if never fetched.
+
+### 8. Notifications, Toasts, and Device Telemetry
+- **Read notifications without pulling the shade**: `GET /api/notifications` returns recent and active notifications (useful for OTP codes, download completions, or incoming messages), filterable by `package`, keyword `q`, `since_ms`, and `limit`.
+- **Capture transient toasts**: `GET /api/toasts` reads recent toast messages that would otherwise disappear in seconds.
+- **Live device telemetry**: `GET /api/device_info`, `GET /api/about`, `GET /api/state`, and `GET /api/packages` report battery percentage, charging status, network type, audio volumes, ringer mode, screen-on/keyguard state, screen dimensions, DPI, rotation, installed apps, and supported capabilities.
+
+### 9. Three Ways for AI Agents to Connect
+- **Streamable HTTP MCP Server (`/mcp/`)**: Exposes 36 MCP tools covering screen observation, finding, clicking, tapping, typing, clipboard, gestures, waits, batching, app launching, notifications/toasts, two-way file relay, and incoming voice calls (compatible with Claude, Cursor, Hermes, OpenClaw, and any Streamable HTTP MCP client).
+- **Full REST API (`/api/*`) + Self-Documenting Guide (`/agent-guide`)**: Every capability is accessible over standard HTTP/JSON with `Authorization: Bearer <CODE>` (or `?code=<CODE>`), consistent HTTP error codes (`409` stale/ambiguous/busy, `422` rejected/invalid, `403` denied/blocked, `503`/`504` unavailable/timeout), and a plain-text `/agent-guide` endpoint agents can read directly.
+- **Interactive Web Control Panel (`/control`)**: A dark, responsive browser UI listing clickable accessibility elements side-by-side with live screenshots so browser agents or humans can inspect and control a device without curl or MCP.
+
+### 10. Android and Windows App Experience
+- **Android (`custroll.apk`, Android 11+ / API 30+)**:
+  - Material Design 3 with Material You dynamic color theming by default, while keeping distinct green/red Connect and Disconnect button colors.
+  - Standalone `SettingsActivity` for Server URL, 2FA toggle, Clear Saved Approvals, Check for Updates, and conditional OEM background settings.
+  - Smart First-Use onboarding that checks each required permission and OEM setting before asking, hiding anything already enabled.
+  - Dedicated **Xiaomi / Redmi / POCO (MIUI / HyperOS)** keep-alive helper that checks Autostart, Battery Saver, and Background Pop-up availability/status, paired with a foreground service, partial wake lock, and AlarmManager watchdog to prevent the OS from killing the bridge.
+  - R8 code minification and resource shrinking for a compact ~1.6 MB APK.
+- **Windows (`Custroll.exe`, Windows 10/11)**:
+  - Lightweight `.NET 10` single-file desktop executable with screen-reader-friendly accessible controls and clean labels.
+  - Smart First-Use window (checks Windows notification state and server URL before prompting) and standalone Settings window.
+  - **Run in Background** system tray mode with tray context menu (`Open Window`, `Settings`, `Disconnect`, `Exit`) and balloon notifications for 2FA alerts, incoming calls, and app updates.
+  - Built-in safe self-replacing updater that verifies the Windows PE (`MZ`) header, closes cleanly, swaps the executable, and relaunches automatically.
+- **Direct GitHub Releases Auto-Updater**: Both Android and Windows check for and download updates directly from GitHub Releases (both silently in the background and manually via **Check for Updates** inside Settings).
 
 ---
 
 ## Download Pre-Built Apps
 
-Download the latest installers directly from [GitHub Releases](https://github.com/sheko404/custroll/releases/latest):
+Download the latest signed installers directly from [GitHub Releases](https://github.com/sheko404/custroll/releases/latest):
 
-- **Android (11+)**: [custroll.apk](https://github.com/sheko404/custroll/releases/latest/download/custroll.apk)
-- **Windows (10/11, .NET 10 Desktop Runtime)**: [Custroll.exe](https://github.com/sheko404/custroll/releases/latest/download/Custroll.exe)
+- **Android 11+ (`.apk`)**: [Download custroll.apk](https://github.com/sheko404/custroll/releases/latest/download/custroll.apk)
+- **Windows 10/11 (`.exe`, requires [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0))**: [Download Custroll.exe](https://github.com/sheko404/custroll/releases/latest/download/Custroll.exe)
 
 ---
 
-## Self-Host the Custroll Server (Quick Start)
+## Self-Host the Custroll Server
 
-Custroll does not hardcode any private server. Deploy your own server in minutes on any Linux VPS (Ubuntu/Debian) using the interactive numbered setup script:
+Deploy the bridge server on any Ubuntu or Debian Linux server using the included numbered setup script:
 
 ```bash
 git clone https://github.com/sheko404/custroll.git
@@ -41,79 +125,136 @@ chmod +x setup.sh
 bash setup.sh
 ```
 
-Select **`1. Full Guided Server Setup`** from the numbered menu. The script walks you through:
+`setup.sh` opens a plain-text, numbered interactive menu:
 
-1. Installing system dependencies (`python3`, `venv`, `nginx`, `certbot`)
-2. Creating `server/.env`, installing Python packages, and enabling the `custroll` systemd service
-3. Setting up your domain with an Nginx WebSocket reverse proxy and a free Let's Encrypt HTTPS certificate
-4. Verifying `/health` and running the server unit tests
-
-You can re-run `bash setup.sh` anytime to manage pairing codes, inspect status/logs, run tests, build apps from source, or update your server from GitHub.
+1. **Full Guided Server Setup (Recommended)** — Runs dependencies, server `.env` + Python `venv` + `systemd` service, Nginx WebSocket reverse proxy + Let's Encrypt HTTPS, and health/unit-test verification end to end.
+2. **Install System Dependencies** — Installs Python 3, `venv`, `pip`, `git`, `curl`, `nginx`, and `certbot`, and optionally opens ports 80/443 in UFW.
+3. **Configure Domain, Nginx & HTTPS (SSL)** — Creates a WebSocket-ready Nginx reverse proxy (`Upgrade`/`Connection` headers, 100 MB upload limit, 1-hour WebSocket timeouts) and obtains a free Let's Encrypt certificate.
+4. **Configure Server (`.env`, `venv`, `systemd`)** — Generates `server/.env`, installs Python dependencies, and enables/starts `custroll.service`.
+5. **Pairing Code Management** — Create, list, or revoke 8-character pairing codes directly on the server.
+6. **Install Optional Build Toolchains** — Installs OpenJDK 17 + Android SDK 34 + Gradle 8.7 and/or the .NET 10 SDK if you want to compile apps on the server.
+7. **Build Android APK / Windows EXE** — Runs the source build scripts interactively.
+8. **Check Status, Health, Logs & Run Tests** — Inspects `systemd` status, checks `/health`, runs server unit tests, and optionally views recent logs.
+9. **Update Server from GitHub & Restart** — Pulls latest commits, updates Python requirements, and restarts `custroll.service`.
+0. **Exit**
 
 ---
 
 ## Connect Your Devices
 
-1. Install **Custroll** on Android (`custroll.apk`) or Windows (`Custroll.exe`).
+1. Install **Custroll** on your Android phone (`custroll.apk`) or launch `Custroll.exe` on Windows.
 2. On the First-Use screen (or inside **Settings**), enter your self-hosted server URL (for example, `https://bridge.yourdomain.com`).
-3. Complete any recommended device permissions shown on first use (already-enabled settings are skipped automatically).
-4. Tap **Connect**, copy your **Agent Prompt**, and share it with your AI agent.
+3. Complete any recommended permissions shown during First-Use onboarding (settings that are already active are skipped automatically).
+4. Tap **Connect**, then tap **Copy Prompt** and paste it into your AI agent.
 
----
+### Connecting AI Agents
 
-## Project Structure
-
-- `server/` — FastAPI + WebSocket bridge server, 2FA engine, MCP server (`/mcp/`), REST API (`/api/*`), and static web UI
-- `android-app/` — Kotlin Android 11+ Accessibility client (Material Design 3 / Material You)
-- `windows-app/` — C# .NET 10 Windows client (UIA3 + MSAA, WinForms + WPF)
-- `windows-app-tests/` — C# automated test suite for the Windows client
-- `setup.sh` — Interactive numbered Linux server setup & management script
-- `build_android.sh` / `build_windows.sh` — Source build scripts
+- **MCP Clients (Claude, Cursor, Hermes, OpenClaw, etc.)**:
+  - Streamable HTTP URL: `https://your-server/mcp/`
+  - Header: `Authorization: Bearer YOUR_8_CHAR_CODE`
+- **REST / HTTP Agents**:
+  - Read `GET https://your-server/agent-guide?code=YOUR_8_CHAR_CODE` for the live coordinate rules and full endpoint guide.
+  - Authenticate with `Authorization: Bearer YOUR_8_CHAR_CODE`.
+- **Browser Control UI**:
+  - Open `https://your-server/control?code=YOUR_8_CHAR_CODE`.
 
 ---
 
 ## Building From Source
 
-### Server Tests
+You can build and test every component of Custroll locally from this repository.
 
-```bash
-cd server
-python3 -m venv venv
-./venv/bin/pip install -r requirements.txt
-./venv/bin/python -m unittest test_unit.py -v
-```
+### 1. Bridge Server (Python / FastAPI)
 
-### Android APK
+**Prerequisites:** Python 3.11 or newer (`python3`, `python3-venv`, `pip`).
 
-Requires OpenJDK 17, Android SDK 34, and Gradle 8.7:
+1. Create a virtual environment and install dependencies:
+   ```bash
+   cd server
+   python3 -m venv venv
+   ./venv/bin/pip install --upgrade pip
+   ./venv/bin/pip install -r requirements.txt
+   ```
+2. Copy the sample environment file and set your public server URL:
+   ```bash
+   cp .env.example .env
+   ```
+   Edit `server/.env` and set `PUBLIC_BASE_URL` (for example `https://bridge.yourdomain.com`), `HOST` (`127.0.0.1`), `PORT` (`8765`), and optionally `GITHUB_REPO` (`sheko404/custroll`) or `TWO_FACTOR_GEOIP_ENABLED` (`1` or `0`).
+3. Run the server locally:
+   ```bash
+   ./venv/bin/uvicorn main:app --host 127.0.0.1 --port 8765 --proxy-headers --forwarded-allow-ips='127.0.0.1,::1'
+   ```
+4. Verify the server unit tests:
+   ```bash
+   ./venv/bin/python -m unittest test_unit.py -v
+   ```
 
+### 2. Android App (Kotlin / Gradle)
+
+**Prerequisites:**
+- OpenJDK 17 (`JAVA_HOME` pointing to JDK 17)
+- Android SDK with `platform-tools`, `platforms;android-34`, and `build-tools;34.0.0` (`ANDROID_HOME` set, e.g. `/opt/android-sdk`)
+- Gradle 8.7
+
+**Option A — Using the build script (Linux/macOS):**
 ```bash
 bash build_android.sh
 ```
+This runs the unit tests (`testDebugUnitTest`), compiles the R8-minified and resource-shrunk release APK (`assembleRelease`), and copies the output to `dist/custroll.apk`.
 
-Optional: pre-fill your own default server URL at build time:
-
+**Option B — Invoking Gradle directly:**
 ```bash
-CUSTROLL_SERVER_URL=wss://bridge.yourdomain.com bash build_android.sh
+cd android-app
+gradle testDebugUnitTest assembleRelease
 ```
+The compiled release APK is written to `android-app/app/build/outputs/apk/release/app-release.apk`.
 
-### Windows EXE
+**Optional build-time configuration:**
+- To pre-populate a default server URL in your custom build (empty by default so users enter their server in the app):
+  ```bash
+  CUSTROLL_SERVER_URL=wss://bridge.yourdomain.com bash build_android.sh
+  ```
+  Or directly with Gradle: `-PcustrollServerUrl=wss://bridge.yourdomain.com`.
+- To point the in-app GitHub updater at your own fork:
+  ```bash
+  CUSTROLL_GITHUB_REPO=youruser/custroll bash build_android.sh
+  ```
+  Or directly with Gradle: `-PcustrollGithubRepo=youruser/custroll`.
 
-Requires the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0):
+### 3. Windows App (C# / .NET 10)
 
+**Prerequisites:**
+- [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) (for building and testing)
+- [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0) on any Windows 10/11 machine where you run the compiled `Custroll.exe`
+
+**Publish the single-file executable:**
+
+On Windows (PowerShell):
 ```powershell
 dotnet publish windows-app/Custroll.Windows.csproj -c Release -r win-x64 --no-self-contained -o windows-app/publish
 ```
+Or on Linux/WSL/Git Bash:
+```bash
+bash build_windows.sh
+```
+The compiled single-file executable is written to `windows-app/publish/Custroll.exe` (and copied to `dist/Custroll.exe` when using `build_windows.sh`).
 
-Run the Windows test suite:
+> If you prefer a completely self-contained executable that bundles the .NET runtime (larger file size, no separate runtime install required), replace `--no-self-contained` with `--self-contained true`.
 
+**Run the automated Windows test suite:**
 ```powershell
 dotnet run --project windows-app-tests/Custroll.Windows.Tests.csproj
 ```
+This tests the staleness guard, notification store, call state machine, hybrid UIA3 + MSAA accessibility engine, 2FA forms and validation, coordinate mapping and screenshot grid, Windows controller actions, and GitHub updater/self-replace script.
 
-To also run the live end-to-end tests against your own server, set `CUSTROLL_TEST_SERVER_URL`:
-
+To also execute the live WebSocket, REST, file-relay, and 2FA end-to-end tests against your own running Custroll server:
 ```powershell
 $env:CUSTROLL_TEST_SERVER_URL = "https://bridge.yourdomain.com"
 dotnet run --project windows-app-tests/Custroll.Windows.Tests.csproj
 ```
+
+---
+
+## License
+
+Custroll is free software released under the **GNU General Public License v3.0 (GPL-3.0)**. See the [LICENSE](LICENSE) file for the full license text.
