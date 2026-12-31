@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Custroll</string>
+    <string name="accessibility_service_label">Custroll Control</string>
+    <string name="accessibility_service_description">Allows your self-hosted AI Bridge server to read the Accessibility Tree, perform taps/typing/gestures, and capture fallback screenshots on Android 11+.</string>
+</resources>

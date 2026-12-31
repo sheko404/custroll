@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWindowsForms>true</UseWindowsForms>
+    <UseWPF>true</UseWPF>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\windows-app\GlobalUsings.cs" />
+    <Compile Include="..\windows-app\BridgeConfig.cs" />
+    <Compile Include="..\windows-app\TreeGuard.cs" />
+    <Compile Include="..\windows-app\NotificationStore.cs" />
+    <Compile Include="..\windows-app\CallStateMachine.cs" />
+    <Compile Include="..\windows-app\NativeWin32.cs" />
+    <Compile Include="..\windows-app\NvdaAccessibilityEngine.cs" />
+    <Compile Include="..\windows-app\UiTreeParser.cs" />
+    <Compile Include="..\windows-app\CallManager.cs" />
+    <Compile Include="..\windows-app\IncomingCallForm.cs" />
+    <Compile Include="..\windows-app\WindowsBridgeController.cs" />
+    <Compile Include="..\windows-app\BridgeWebSocketClient.cs" />
+    <Compile Include="..\windows-app\WindowsUpdateChecker.cs" />
+    <Compile Include="..\windows-app\TwoFactorManager.cs" />
+    <Compile Include="..\windows-app\SettingsForm.cs" />
+    <Compile Include="..\windows-app\FirstUseForm.cs" />
+    <Compile Include="..\windows-app\AllowDurationDialog.cs" />
+    <Compile Include="..\windows-app\TwoFactorApprovalForm.cs" />
+    <Compile Include="..\windows-app\CoordinateMapper.cs" />
+    <Compile Include="..\windows-app\UpdateDialogForm.cs" />
+  </ItemGroup>
+</Project>

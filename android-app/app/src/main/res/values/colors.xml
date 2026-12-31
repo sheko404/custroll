@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Material 3 Light Baseline Fallback (used on Android 11 / when Dynamic Color is unavailable) -->
+    <color name="md_theme_light_primary">#1A56DB</color>
+    <color name="md_theme_light_onPrimary">#FFFFFF</color>
+    <color name="md_theme_light_primaryContainer">#DAE2FF</color>
+    <color name="md_theme_light_onPrimaryContainer">#001946</color>
+    <color name="md_theme_light_secondary">#575E71</color>
+    <color name="md_theme_light_onSecondary">#FFFFFF</color>
+    <color name="md_theme_light_secondaryContainer">#DCE2F9</color>
+    <color name="md_theme_light_onSecondaryContainer">#141B2C</color>
+    <color name="md_theme_light_tertiary">#725572</color>
+    <color name="md_theme_light_onTertiary">#FFFFFF</color>
+    <color name="md_theme_light_tertiaryContainer">#FDD7FB</color>
+    <color name="md_theme_light_onTertiaryContainer">#2A132C</color>
+    <color name="md_theme_light_error">#BA1A1A</color>
+    <color name="md_theme_light_onError">#FFFFFF</color>
+    <color name="md_theme_light_errorContainer">#FFDAD6</color>
+    <color name="md_theme_light_onErrorContainer">#410002</color>
+    <color name="md_theme_light_surface">#FAF8FF</color>
+    <color name="md_theme_light_onSurface">#1A1B21</color>
+    <color name="md_theme_light_onSurfaceVariant">#45464F</color>
+    <color name="md_theme_light_outline">#757780</color>
+    <color name="md_theme_light_outlineVariant">#C5C6D0</color>
+
+    <!-- Material 3 Dark Baseline Fallback (used on Android 11 / when Dynamic Color is unavailable) -->
+    <color name="md_theme_dark_primary">#B2C5FF</color>
+    <color name="md_theme_dark_onPrimary">#002C71</color>
+    <color name="md_theme_dark_primaryContainer">#00409E</color>
+    <color name="md_theme_dark_onPrimaryContainer">#DAE2FF</color>
+    <color name="md_theme_dark_secondary">#C0C6DC</color>
+    <color name="md_theme_dark_onSecondary">#2A3042</color>
+    <color name="md_theme_dark_secondaryContainer">#404659</color>
+    <color name="md_theme_dark_onSecondaryContainer">#DCE2F9</color>
+    <color name="md_theme_dark_tertiary">#E0BBDF</color>
+    <color name="md_theme_dark_onTertiary">#412743</color>
+    <color name="md_theme_dark_tertiaryContainer">#593E5A</color>
+    <color name="md_theme_dark_onTertiaryContainer">#FDD7FB</color>
+    <color name="md_theme_dark_error">#FFB4AB</color>
+    <color name="md_theme_dark_onError">#690005</color>
+    <color name="md_theme_dark_errorContainer">#93000A</color>
+    <color name="md_theme_dark_onErrorContainer">#FFDAD6</color>
+    <color name="md_theme_dark_surface">#121318</color>
+    <color name="md_theme_dark_onSurface">#E3E2E9</color>
+    <color name="md_theme_dark_onSurfaceVariant">#C5C6D0</color>
+    <color name="md_theme_dark_outline">#8F909A</color>
+    <color name="md_theme_dark_outlineVariant">#45464F</color>
+</resources>

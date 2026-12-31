@@ -1,0 +1,44 @@
+# Python / Server runtime & secrets
+server/.env
+server/codes.json
+server/two_factor.json
+server/version.json
+server/windows_version.json
+server/venv/
+venv/
+__pycache__/
+*.py[cod]
+*.log
+
+# Built binaries & releases
+*.apk
+*.aab
+*.exe
+*.pdb
+*.nupkg
+publish/
+dist/
+releases/
+
+# Android / Gradle
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/local.properties
+android-app/.idea/
+*.keystore
+*.jks
+
+# .NET / Windows
+windows-app/bin/
+windows-app/obj/
+windows-app/publish/
+windows-app-tests/bin/
+windows-app-tests/obj/
+.vs/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp

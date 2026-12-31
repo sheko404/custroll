@@ -1,0 +1,379 @@
+"""
+Unit tests for Custroll server internals (auth, rate limiting behind proxy,
+public URL scheme upgrade, error HTTP status mapping, file relay cache,
+tree text formatting, and request model tree_generation fields).
+"""
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+import auth
+import call_scheduler as cs
+import file_cache as fc
+import main
+import mcp_server
+
+
+class FakeRequest:
+    def __init__(self, host: str, headers: dict[str, str] | None = None, base_url: str = "http://bridge.example.com/"):
+        self.client = SimpleNamespace(host=host)
+        self.headers = {k.lower(): v for k, v in (headers or {}).items()}
+        self.base_url = base_url
+
+
+class ServerUnitTests(unittest.TestCase):
+    def test_client_ip_respects_forwarded_headers_only_from_loopback(self):
+        req_local_xff = FakeRequest("127.0.0.1", {"X-Forwarded-For": "203.0.113.5, 10.0.0.1"})
+        self.assertEqual(main._client_ip(req_local_xff), "203.0.113.5")
+
+        req_local_xri = FakeRequest("::1", {"X-Real-IP": "198.51.100.7"})
+        self.assertEqual(main._client_ip(req_local_xri), "198.51.100.7")
+
+        # Direct external client cannot spoof X-Forwarded-For
+        req_direct = FakeRequest("192.0.2.9", {"X-Forwarded-For": "1.2.3.4"})
+        self.assertEqual(main._client_ip(req_direct), "192.0.2.9")
+
+    def test_public_base_url_upgrades_https_from_forwarded_proto(self):
+        req_https = FakeRequest("127.0.0.1", {"X-Forwarded-Proto": "https"}, "http://bridge.example.com/")
+        self.assertEqual(main._public_base_url(req_https), "https://bridge.example.com")
+
+        req_http = FakeRequest("127.0.0.1", {}, "http://127.0.0.1:8765/")
+        self.assertEqual(main._public_base_url(req_http), "http://127.0.0.1:8765")
+
+    def test_rate_limit_isolated_per_ip(self):
+        ip_bad = "203.0.113.200"
+        ip_good = "203.0.113.201"
+        auth._failed_attempts.pop(ip_bad, None)
+        auth._failed_attempts.pop(ip_good, None)
+        for _ in range(auth.MAX_FAILS_PER_MIN):
+            auth.record_failed_attempt(ip_bad)
+        self.assertFalse(auth.check_rate_limit(ip_bad))
+        self.assertTrue(auth.check_rate_limit(ip_good))
+
+    def test_structured_error_response_status_codes(self):
+        expected = {
+            "stale_node": 409,
+            "stale_key": 409,
+            "ambiguous": 409,
+            "node_gone": 404,
+            "not_found": 404,
+            "clipboard_restricted": 403,
+            "blocked": 403,
+            "not_editable": 422,
+            "input_rejected": 422,
+            "invalid_params": 422,
+            "no_handler": 422,
+            "unsupported": 501,
+            "download_failed": 502,
+            "no_window": 503,
+            "service_disabled": 503,
+            "timeout": 504,
+            "clipboard_error": 500,
+            "storage_error": 500,
+            "screenshot_failed": 500,
+            "internal_error": 500,
+        }
+        for code, status in expected.items():
+            resp = main._structured_error_response(
+                {
+                    "ok": False,
+                    "error": {"code": code, "message": f"msg for {code}", "hint": "do retry"},
+                    "data": {"current_tree_generation": 2},
+                }
+            )
+            self.assertEqual(resp.status_code, status, f"Wrong status for {code}")
+
+    def test_all_write_request_models_accept_tree_generation(self):
+        self.assertEqual(main.ClickReq(key="k", tree_generation=0).tree_generation, 0)
+        self.assertEqual(main.TypeReq(text="hi", tree_generation=999).tree_generation, 999)
+        self.assertEqual(main.PasteReq(key="k", tree_generation=2).tree_generation, 2)
+        self.assertEqual(main.KeyReq(key="ENTER", tree_generation=2).tree_generation, 2)
+        self.assertEqual(main.TapReq(x=10, y=20, tree_generation=2).tree_generation, 2)
+        self.assertEqual(main.SwipeReq(start_x=0, start_y=0, end_x=10, end_y=10, tree_generation=2).tree_generation, 2)
+        self.assertEqual(main.HoldAndDragReq(start_x=0, start_y=0, end_x=10, end_y=10, tree_generation=2).tree_generation, 2)
+        self.assertEqual(main.GestureReq(points=[{"x": 1, "y": 2}], tree_generation=2).tree_generation, 2)
+        self.assertEqual(main.ActionReq(action="back", tree_generation=2).tree_generation, 2)
+        self.assertEqual(main.BatchReq(ops=[{"key": "ENTER"}], tree_generation=2).tree_generation, 2)
+
+    def test_code_store_atomic_save_and_revoke(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "codes.json"
+            store = auth.CodeStore(path=p)
+            c = store.create_code(label="unit-test")
+            self.assertEqual(store.is_valid(c.lower()), c)
+            self.assertTrue(p.exists())
+            self.assertFalse(p.with_suffix(".json.tmp").exists())
+            self.assertTrue(store.revoke(c))
+            self.assertIsNone(store.is_valid(c))
+
+    def test_file_relay_cache_owner_isolation_and_auto_delete(self):
+        cache = fc.FileRelayCache()
+        item = cache.put("AAAAAAAA", "../evil name?.apk", b"APKBYTES", "application/vnd.android.package-archive")
+        self.assertNotIn("..", item.filename)
+        # Wrong owner cannot pop
+        self.assertIsNone(cache.pop_for_owner(item.file_id, "BBBBBBBB"))
+        # Right owner pops once and deletes immediately
+        popped = cache.pop_for_owner(item.file_id, "AAAAAAAA")
+        self.assertIsNotNone(popped)
+        assert popped is not None
+        self.assertEqual(popped[1], b"APKBYTES")
+        self.assertFalse(item.path.exists())
+        self.assertIsNone(cache.pop_for_owner(item.file_id, "AAAAAAAA"))
+
+    def test_format_tree_text_strips_bidi_and_shows_generation(self):
+        txt = mcp_server._format_tree_text(
+            {
+                "ok": True,
+                "data": {
+                    "foreground_package": "com.termux",
+                    "screen_width": 1080,
+                    "screen_height": 2400,
+                    "rotation": 0,
+                    "screen_hash": "1234",
+                    "screen_version": 5,
+                    "tree_generation": 7,
+                    "ime_up": True,
+                    "nodes": [
+                        {
+                            "id": 1,
+                            "key": "com.termux@Button#eece2f53",
+                            "window_id": 10,
+                            "role": "Button",
+                            "text": "\u200e\u200fESC",
+                            "cx": 50,
+                            "cy": 100,
+                            "clickable": True,
+                        }
+                    ],
+                },
+            }
+        )
+        self.assertIn("gen=7", txt)
+        self.assertNotIn("\u200e", txt)
+        self.assertNotIn("\u200f", txt)
+        self.assertIn('"ESC"', txt)
+
+
+    def test_file_relay_cache_pull_reservation_and_auto_delete(self):
+        cache = fc.FileRelayCache()
+        tid = cache.reserve_pull("AAAAAAAA")
+        # Wrong owner cannot complete pull
+        self.assertIsNone(cache.complete_pull(tid, "BBBBBBBB", "a.pdf", b"PDF", "application/pdf"))
+        # Right owner completes pull once
+        item = cache.complete_pull(tid, "AAAAAAAA", "../doc.pdf", b"PDFDATA", "application/pdf")
+        self.assertIsNotNone(item)
+        assert item is not None
+        self.assertEqual(item.filename, "doc.pdf")
+        # Duplicate push to consumed slot fails
+        self.assertIsNone(cache.complete_pull(tid, "AAAAAAAA", "doc.pdf", b"DUP", "application/pdf"))
+        # Wrong owner cannot pop
+        self.assertIsNone(cache.pop_for_owner(tid, "BBBBBBBB"))
+        # Right owner pops and deletes immediately
+        popped = cache.pop_for_owner(tid, "AAAAAAAA")
+        self.assertIsNotNone(popped)
+        assert popped is not None
+        self.assertEqual(popped[1], b"PDFDATA")
+        self.assertFalse(item.path.exists())
+        self.assertIsNone(cache.pop_for_owner(tid, "AAAAAAAA"))
+
+    def test_v360_models_thumbnail_open_url_and_pull(self):
+        c = main.ClickReq(key="k", thumbnail=True, thumbnail_scale=0.4, thumbnail_quality=60)
+        self.assertTrue(c.thumbnail)
+        self.assertEqual(c.thumbnail_scale, 0.4)
+        u = main.OpenUrlReq(url="https://example.com", tree_generation=2, thumbnail=True)
+        self.assertEqual(u.url, "https://example.com")
+        self.assertEqual(u.tree_generation, 2)
+        p = main.PullFileReq(path="Download/Custroll/a.txt", raw=True)
+        self.assertTrue(p.raw)
+
+
+    def test_call_scheduler_parse_and_validation(self):
+        import time as _t
+        delay, fire_at = cs.parse_schedule_delay(delay_seconds=30.0)
+        self.assertAlmostEqual(delay, 30.0, delta=0.5)
+        self.assertGreater(fire_at, _t.time() + 25.0)
+
+        # Future Unix epoch string
+        future_ts = _t.time() + 120.0
+        d2, _ = cs.parse_schedule_delay(at=str(future_ts))
+        self.assertGreater(d2, 110.0)
+
+        # Past timestamp rejected
+        with self.assertRaises(ValueError):
+            cs.parse_schedule_delay(at="2020-01-01T00:00:00Z")
+
+        # Negative delay rejected
+        with self.assertRaises(ValueError):
+            cs.parse_schedule_delay(delay_seconds=-10.0)
+
+        # CallReq & busy status code
+        req = main.CallReq(caller_name="Bot", message="Done!", ring_timeout_s=20, delay_seconds=60)
+        self.assertEqual(req.caller_name, "Bot")
+        self.assertEqual(main._ERROR_STATUS_MAP["busy"], 409)
+
+    def test_two_factor_duration_and_store_persistence(self):
+        import asyncio
+        import tempfile
+        import time as _t
+        from pathlib import Path
+        import two_factor as tf
+
+        # Duration parsing
+        self.assertEqual(tf.compute_duration_seconds(15, "minutes"), 900)
+        self.assertEqual(tf.compute_duration_seconds(2, "hours"), 7200)
+        self.assertEqual(tf.compute_duration_seconds(3, "days"), 259200)
+        self.assertEqual(tf.compute_duration_seconds(1, "weeks"), 604800)
+        for bad_val, bad_unit in [(0, "minutes"), (-5, "hours"), ("abc", "days"), (1, "centuries"), (True, "minutes"), (400, "days")]:
+            with self.assertRaises(ValueError):
+                tf.compute_duration_seconds(bad_val, bad_unit)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "two_factor.json"
+            mgr = tf.TwoFactorManager(path=p)
+            self.assertFalse(mgr.is_enabled("CODE1111"))
+
+            # Per-device isolation under same code
+            mgr.set_enabled("CODE1111", True, device_id="win-1")
+            mgr.set_enabled("CODE1111", False, device_id="and-1")
+            self.assertTrue(mgr.is_enabled("CODE1111", "win-1"))
+            self.assertFalse(mgr.is_enabled("CODE1111", "and-1"))
+            self.assertTrue(mgr.is_enabled("CODE1111"))
+
+            # Allow always + timed rules + expiry + persistence reload
+            mgr.add_allow_always("CODE1111", "198.51.100.10", location="Tripoli, Libya")
+            mgr.add_allow_for("CODE1111", "198.51.100.20", duration_seconds=120, duration_value=2, duration_unit="minutes")
+            mgr.add_allow_for("CODE1111", "198.51.100.30", duration_seconds=1)
+            mgr._rules["CODE1111"]["198.51.100.30"]["expires_at"] = _t.time() - 5.0
+            mgr._save()
+
+            mgr2 = tf.TwoFactorManager(path=p)
+            self.assertTrue(mgr2.is_enabled("CODE1111", "win-1"))
+            self.assertFalse(mgr2.is_enabled("CODE1111", "and-1"))
+            self.assertIsNotNone(mgr2.get_active_rule("CODE1111", "198.51.100.10"))
+            self.assertIsNotNone(mgr2.get_active_rule("CODE1111", "198.51.100.20"))
+            self.assertIsNone(mgr2.get_active_rule("CODE1111", "198.51.100.30"))
+
+            # Code rotation preserves 2FA enabled state and clears old trusted IPs
+            mgr2.on_code_rotated("CODE1111", "CODE2222")
+            self.assertTrue(mgr2.is_enabled("CODE2222", "win-1"))
+            self.assertIsNone(mgr2.get_active_rule("CODE2222", "198.51.100.10"))
+
+            # Local/private GeoIP detection
+            loc_local = asyncio.run(mgr2.resolve_ip_location("127.0.0.1"))
+            loc_priv = asyncio.run(mgr2.resolve_ip_location("192.168.1.50"))
+            self.assertIn("Localhost", loc_local)
+            self.assertIn("Private", loc_priv)
+
+    def test_two_factor_challenge_flows(self):
+        import asyncio
+        import os
+        import tempfile
+        from pathlib import Path
+        import two_factor as tf
+
+        class FakeWS:
+            def __init__(self):
+                self.sent = []
+
+            async def send_json(self, payload):
+                self.sent.append(payload)
+
+        class FakeSession:
+            def __init__(self, owner_code, device_id, platform):
+                self.owner_code = owner_code
+                self.device_id = device_id
+                self.platform = platform
+                self.websocket = FakeWS()
+
+        class FakeHub:
+            def __init__(self, sess):
+                self.sess = sess
+
+            def resolve_device(self, owner_code, device_id=None):
+                if self.sess is None:
+                    raise LookupError("No device")
+                return self.sess
+
+        async def run_scenarios():
+            old_env = os.environ.get("TWO_FACTOR_GEOIP_ENABLED")
+            os.environ["TWO_FACTOR_GEOIP_ENABLED"] = "0"
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    mgr = tf.TwoFactorManager(path=Path(td) / "tf.json")
+                    sess = FakeSession("AAAA2222", "win-abc", "windows")
+                    fhub = FakeHub(sess)
+
+                    # Disabled -> passes immediately without WS event
+                    res0 = await mgr.verify_access(fhub, "AAAA2222", "10.0.0.5", "Agent/1.0", "GET /api/screen")
+                    self.assertTrue(res0["allowed"])
+                    self.assertEqual(len(sess.websocket.sent), 0)
+
+                    # Enable 2FA on Windows device
+                    mgr.set_enabled("AAAA2222", True, device_id="win-abc")
+
+                    # 1. Allow once -> approves current request only; next request prompts again
+                    async def approve_later(decision, val=None, unit=""):
+                        await asyncio.sleep(0.05)
+                        ch_id = sess.websocket.sent[-1]["challenge_id"]
+                        r = mgr.resolve_challenge("AAAA2222", ch_id, decision, val, unit)
+                        self.assertTrue(r["ok"])
+
+                    t = asyncio.create_task(approve_later("allow_once"))
+                    res1 = await mgr.verify_access(fhub, "AAAA2222", "10.0.0.5", "Agent/1.0", "GET /api/screen")
+                    await t
+                    self.assertEqual(res1["reason"], "allow_once")
+                    self.assertEqual(len(sess.websocket.sent), 1)
+                    self.assertEqual(sess.websocket.sent[0]["type"], "two_factor_request")
+                    self.assertIsNone(mgr.get_active_rule("AAAA2222", "10.0.0.5"))
+
+                    # 2. Deny -> raises TwoFactorError(2fa_denied)
+                    t = asyncio.create_task(approve_later("deny"))
+                    with self.assertRaises(tf.TwoFactorError) as ctx:
+                        await mgr.verify_access(fhub, "AAAA2222", "10.0.0.5", "Agent/1.0", "GET /api/screen")
+                    await t
+                    self.assertEqual(ctx.exception.code, "2fa_denied")
+
+                    # 3. Allow for 5 minutes -> approves AND subsequent call bypasses prompt
+                    t = asyncio.create_task(approve_later("allow_for", 5, "minutes"))
+                    res3 = await mgr.verify_access(fhub, "AAAA2222", "10.0.0.6", "Agent/1.0", "GET /api/screen")
+                    await t
+                    self.assertEqual(res3["reason"], "allow_for")
+                    sent_before = len(sess.websocket.sent)
+                    res3b = await mgr.verify_access(fhub, "AAAA2222", "10.0.0.6", "Agent/1.0", "GET /api/screen")
+                    self.assertEqual(res3b["reason"], "rule_timed")
+                    self.assertEqual(len(sess.websocket.sent), sent_before)
+
+                    # 4. Allow always -> approves AND subsequent call bypasses prompt
+                    t = asyncio.create_task(approve_later("allow_always"))
+                    res4 = await mgr.verify_access(fhub, "AAAA2222", "10.0.0.7", "Agent/1.0", "GET /api/screen")
+                    await t
+                    self.assertEqual(res4["reason"], "allow_always")
+                    sent_before = len(sess.websocket.sent)
+                    res4b = await mgr.verify_access(fhub, "AAAA2222", "10.0.0.7", "Agent/1.0", "GET /api/screen")
+                    self.assertEqual(res4b["reason"], "rule_always")
+                    self.assertEqual(len(sess.websocket.sent), sent_before)
+
+                    # 5. Timeout -> sends two_factor_cancel and raises 2fa_timeout
+                    with self.assertRaises(tf.TwoFactorError) as ctx_to:
+                        await mgr.verify_access(fhub, "AAAA2222", "10.0.0.8", "Agent/1.0", "GET /api/screen", timeout_sec=0.1)
+                    self.assertEqual(ctx_to.exception.code, "2fa_timeout")
+                    self.assertEqual(sess.websocket.sent[-1]["type"], "two_factor_cancel")
+
+                    # 6. Offline device -> raises 2fa_device_offline
+                    with self.assertRaises(tf.TwoFactorError) as ctx_off:
+                        await mgr.verify_access(FakeHub(None), "AAAA2222", "10.0.0.9", "Agent/1.0", "GET /api/screen")
+                    self.assertEqual(ctx_off.exception.code, "2fa_device_offline")
+            finally:
+                if old_env is None:
+                    os.environ.pop("TWO_FACTOR_GEOIP_ENABLED", None)
+                else:
+                    os.environ["TWO_FACTOR_GEOIP_ENABLED"] = old_env
+
+        asyncio.run(run_scenarios())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
