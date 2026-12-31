@@ -104,20 +104,26 @@ step_configure_server_and_service() {
         return 1
     fi
 
-    local cur_url cur_host cur_port cur_repo cur_geoip
+    local cur_url cur_host cur_port cur_repo cur_geoip cur_autoupd cur_autoupd_int cur_branch
     cur_url="$(load_env_value PUBLIC_BASE_URL "https://bridge.example.com")"
     cur_host="$(load_env_value HOST "127.0.0.1")"
     cur_port="$(load_env_value PORT "8765")"
     cur_repo="$(load_env_value GITHUB_REPO "$GITHUB_REPO_DEFAULT")"
     cur_geoip="$(load_env_value TWO_FACTOR_GEOIP_ENABLED "1")"
+    cur_autoupd="$(load_env_value AUTO_UPDATE_ENABLED "1")"
+    cur_autoupd_int="$(load_env_value AUTO_UPDATE_INTERVAL_SECONDS "300")"
+    cur_branch="$(load_env_value AUTO_UPDATE_BRANCH "main")"
 
-    local pub_url host port gh_repo geoip
+    local pub_url host port gh_repo geoip autoupd autoupd_int branch
     pub_url="$(prompt_default "Public server URL (e.g. https://bridge.yourdomain.com)" "$cur_url")"
     pub_url="${pub_url%/}"
     host="$(prompt_default "Internal listen host (use 127.0.0.1 behind Nginx)" "$cur_host")"
     port="$(prompt_default "Internal listen port" "$cur_port")"
     gh_repo="$(prompt_default "GitHub repository for app updates" "$cur_repo")"
     geoip="$(prompt_default "Enable GeoIP city lookup for 2FA alerts (1=yes, 0=no)" "$cur_geoip")"
+    autoupd="$(prompt_default "Enable automatic periodic server self-updates from Git (1=yes, 0=no)" "$cur_autoupd")"
+    autoupd_int="$(prompt_default "Server auto-update check interval in seconds" "$cur_autoupd_int")"
+    branch="$(prompt_default "Git branch to track for server auto-updates" "$cur_branch")"
 
     cat > "$ENV_FILE" <<EOF
 PUBLIC_BASE_URL=${pub_url}
@@ -125,6 +131,11 @@ HOST=${host}
 PORT=${port}
 GITHUB_REPO=${gh_repo}
 TWO_FACTOR_GEOIP_ENABLED=${geoip}
+AUTO_UPDATE_ENABLED=${autoupd}
+AUTO_UPDATE_INTERVAL_SECONDS=${autoupd_int}
+AUTO_UPDATE_REMOTE=origin
+AUTO_UPDATE_BRANCH=${branch}
+AUTO_UPDATE_INSTALL_DEPS=1
 EOF
     chmod 600 "$ENV_FILE"
     echo "Saved configuration to $ENV_FILE."
@@ -155,7 +166,7 @@ WorkingDirectory=${SERVER_DIR}
 EnvironmentFile=${ENV_FILE}
 ExecStart=${VENV_DIR}/bin/uvicorn main:app --host ${host} --port ${port} --proxy-headers --forwarded-allow-ips='127.0.0.1,::1'
 Restart=always
-RestartSec=3
+RestartSec=2
 LimitNOFILE=65536
 
 [Install]

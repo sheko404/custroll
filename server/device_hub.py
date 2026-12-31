@@ -115,6 +115,39 @@ class DeviceHub:
     def total_connected(self) -> int:
         return len(self._devices)
 
+    async def notify_all_restarting(
+        self,
+        reason: str = "server_update",
+        version: str = "",
+        reconnect_delay_ms: int = 1500,
+    ) -> int:
+        """Notify all connected Android/Windows clients of an imminent server restart and close with 1012."""
+        async with self._lock:
+            sessions = list(self._devices.values())
+
+        notified = 0
+        payload = {
+            "type": "server_restarting",
+            "reason": reason,
+            "version": version,
+            "reconnect_delay_ms": max(500, int(reconnect_delay_ms)),
+        }
+        for sess in sessions:
+            for fut in list(sess.pending.values()):
+                if not fut.done():
+                    fut.set_exception(ConnectionError("Server is restarting to apply an update"))
+            sess.pending.clear()
+            try:
+                await sess.websocket.send_json(payload)
+                notified += 1
+            except Exception:
+                pass
+            try:
+                await sess.websocket.close(code=1012, reason="Server restarting for update")
+            except Exception:
+                pass
+        return notified
+
     def list_devices(self, owner_code: str) -> list[dict[str, Any]]:
         return [
             d.to_dict()

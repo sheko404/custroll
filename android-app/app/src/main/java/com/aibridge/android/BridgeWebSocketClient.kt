@@ -42,6 +42,9 @@ class BridgeWebSocketClient(private val context: Context) {
     @Volatile
     private var isConnected = false
 
+    @Volatile
+    private var serverRestarting = false
+
     private var reconnectDelaySec = 2L
     private var reconnectTask: ScheduledFuture<*>? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -171,6 +174,7 @@ class BridgeWebSocketClient(private val context: Context) {
         webSocket = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
                 isConnected = true
+                serverRestarting = false
                 reconnectDelaySec = 2L
                 BridgeConfig.connectionStatus = "Connected"
                 BridgeConfig.log("Connected to bridge server.")
@@ -205,6 +209,14 @@ class BridgeWebSocketClient(private val context: Context) {
                             fastWorker.execute { TwoFactorManager.onCancelReceived(context, cid) }
                             return
                         }
+                        "server_restarting" -> {
+                            val delayMs = peek.optLong("reconnect_delay_ms", 1500L).coerceIn(500L, 10000L)
+                            serverRestarting = true
+                            reconnectDelaySec = ((delayMs + 999L) / 1000L).coerceAtLeast(1L)
+                            BridgeConfig.connectionStatus = "Reconnecting (server update)..."
+                            BridgeConfig.log("Server is updating and restarting — reconnecting automatically...")
+                            return
+                        }
                     }
                 } catch (_: Exception) {
                 }
@@ -219,15 +231,27 @@ class BridgeWebSocketClient(private val context: Context) {
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
                 isConnected = false
-                BridgeConfig.connectionStatus = "Disconnected ($code)"
-                BridgeConfig.log("Closed: $code $reason")
+                if (serverRestarting || code == 1012) {
+                    reconnectDelaySec = reconnectDelaySec.coerceAtMost(2L)
+                    BridgeConfig.connectionStatus = "Reconnecting (server update)..."
+                    BridgeConfig.log("Server restarted ($code $reason); reconnecting automatically...")
+                } else {
+                    BridgeConfig.connectionStatus = "Disconnected ($code)"
+                    BridgeConfig.log("Closed: $code $reason")
+                }
                 scheduleReconnect()
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
                 isConnected = false
-                BridgeConfig.connectionStatus = "Error: ${t.message}"
-                BridgeConfig.log("Connection error: ${t.message}")
+                if (serverRestarting) {
+                    reconnectDelaySec = reconnectDelaySec.coerceAtMost(2L)
+                    BridgeConfig.connectionStatus = "Reconnecting (server update)..."
+                    BridgeConfig.log("Waiting for server restart to finish...")
+                } else {
+                    BridgeConfig.connectionStatus = "Error: ${t.message}"
+                    BridgeConfig.log("Connection error: ${t.message}")
+                }
                 scheduleReconnect()
             }
         })

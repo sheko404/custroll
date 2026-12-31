@@ -35,6 +35,7 @@ from call_scheduler import call_scheduler, parse_schedule_delay
 from device_hub import hub
 from file_cache import file_cache
 from mcp_server import _format_tree_text, mcp
+from self_updater import server_updater
 from two_factor import (
     TwoFactorError,
     attach_grant_if_timed,
@@ -138,8 +139,13 @@ async def require_code(request: Request) -> str:
 
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
-    async with mcp.session_manager.run():
-        yield
+    server_updater.configure_callbacks(on_notify_clients=hub.notify_all_restarting)
+    server_updater.start()
+    try:
+        async with mcp.session_manager.run():
+            yield
+    finally:
+        await server_updater.stop()
 
 
 app = FastAPI(
@@ -416,7 +422,23 @@ async def health():
         "rest_endpoint": "/api",
         "web_ui": "/control",
         "landing_page": "/",
+        "auto_update": server_updater.status(),
     }
+
+
+@app.get("/api/server/update/status")
+async def api_server_update_status():
+    """Return read-only status of the server's periodic source auto-updater."""
+    return {"ok": True, **server_updater.status()}
+
+
+@app.post("/api/server/update/check")
+async def api_server_update_check(request: Request):
+    """Trigger an immediate source update check (restricted to local loopback requests)."""
+    peer = request.client.host if request.client else ""
+    if peer not in ("127.0.0.1", "::1", "localhost"):
+        raise HTTPException(status_code=403, detail="Manual server update checks are only permitted from localhost.")
+    return await server_updater.check_and_update(trigger_restart=True)
 
 
 def _read_version_name(filename: str, fallback: str) -> str:

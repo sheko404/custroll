@@ -101,7 +101,12 @@ No private third-party server is hardcoded anywhere in Custroll. You host your o
   - Smart First-Use window (checks Windows notification state and server URL before prompting) and standalone Settings window.
   - **Run in Background** system tray mode with tray context menu (`Open Window`, `Settings`, `Disconnect`, `Exit`) and balloon notifications for 2FA alerts, incoming calls, and app updates.
   - Built-in safe self-replacing updater that verifies the Windows PE (`MZ`) header, closes cleanly, swaps the executable, and relaunches automatically.
-- **Direct GitHub Releases Auto-Updater**: Both Android and Windows check for and download updates directly from GitHub Releases (both silently in the background and manually via **Check for Updates** inside Settings).
+- **Direct GitHub Releases Auto-Updater (Apps)**: Both Android and Windows check for and download updates directly from GitHub Releases (both silently in the background and manually via **Check for Updates** inside Settings).
+- **Automatic Periodic Server Self-Updates and Client Reconnection**:
+  - The Custroll bridge server periodically checks its Git remote (`origin/main` every 5 minutes by default, configurable via `AUTO_UPDATE_ENABLED` and `AUTO_UPDATE_INTERVAL_SECONDS` in `server/.env`).
+  - When new source commits are available, the server fast-forwards cleanly without touching untracked runtime files (`.env`, `codes.json`, `two_factor.json`), compiles all Python files via `py_compile` (rolling back automatically if a syntax or dependency error occurs), and installs updated packages whenever `requirements.txt` changes.
+  - Before restarting itself automatically (via `systemd` `Restart=always` or in-place re-exec when run standalone), the server sends a `server_restarting` control frame and WebSocket close code `1012` to every connected Android and Windows client so they reconnect automatically within 1–2 seconds once the updated server is back online.
+  - Live auto-update status is exposed in `GET /health` and `GET /api/server/update/status`, and local administrators can trigger an immediate check via `POST http://127.0.0.1:8765/api/server/update/check`.
 
 ---
 

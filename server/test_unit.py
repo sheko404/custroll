@@ -374,6 +374,129 @@ class ServerUnitTests(unittest.TestCase):
 
         asyncio.run(run_scenarios())
 
+    def test_self_updater_up_to_date_update_rollback_and_client_notify(self):
+        import asyncio
+        import subprocess
+        import device_hub as dh
+        import self_updater as su
+
+        class FakeRestartWS:
+            def __init__(self):
+                self.sent = []
+                self.closed = None
+
+            async def send_json(self, payload):
+                self.sent.append(payload)
+
+            async def close(self, code=1000, reason=""):
+                self.closed = (code, reason)
+
+        def git(cwd: Path, *args: str) -> str:
+            res = subprocess.run(
+                ["git", *args],
+                cwd=str(cwd),
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            return res.stdout.strip()
+
+        async def run_git_scenarios():
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                remote_dir = td_path / "remote.git"
+                seed_dir = td_path / "seed"
+                clone_dir = td_path / "clone"
+
+                git(td_path, "init", "--bare", str(remote_dir))
+                git(td_path, "init", "-b", "main", str(seed_dir))
+                git(seed_dir, "config", "user.email", "test@example.com")
+                git(seed_dir, "config", "user.name", "Test")
+                (seed_dir / "server").mkdir()
+                (seed_dir / "server" / "main.py").write_text("VALUE = 1\n", encoding="utf-8")
+                (seed_dir / "server" / "requirements.txt").write_text("fastapi\n", encoding="utf-8")
+                git(seed_dir, "add", "-A")
+                git(seed_dir, "commit", "-m", "initial")
+                git(seed_dir, "remote", "add", "origin", str(remote_dir))
+                git(seed_dir, "push", "-u", "origin", "main")
+
+                git(td_path, "clone", "-b", "main", str(remote_dir), str(clone_dir))
+                git(clone_dir, "config", "user.email", "test@example.com")
+                git(clone_dir, "config", "user.name", "Test")
+
+                # Untracked runtime file must NOT block updates
+                (clone_dir / "server" / ".env").write_text("PORT=8765\n", encoding="utf-8")
+
+                test_hub = dh.DeviceHub()
+                ws = FakeRestartWS()
+                await test_hub.register("AAAA1111", "dev-1", "Pixel", ws)
+
+                restarts = {"count": 0}
+                updater = su.ServerAutoUpdater(
+                    server_dir=clone_dir / "server",
+                    enabled=True,
+                    interval_seconds=60,
+                    remote="origin",
+                    branch="main",
+                    install_deps=False,
+                    reconnect_delay_ms=1500,
+                    on_notify_clients=test_hub.notify_all_restarting,
+                    on_trigger_restart=lambda: restarts.__setitem__("count", restarts["count"] + 1),
+                )
+
+                # 1. Up to date -> no update, no restart
+                r0 = await updater.check_and_update(trigger_restart=True)
+                self.assertTrue(r0["ok"])
+                self.assertFalse(r0["updated"])
+                self.assertEqual(r0["status"], "up_to_date")
+                self.assertEqual(restarts["count"], 0)
+                self.assertEqual(len(ws.sent), 0)
+
+                # 2. Push valid commit -> pulls, notifies client with server_restarting + close(1012), triggers restart
+                (seed_dir / "server" / "main.py").write_text("VALUE = 2\n", encoding="utf-8")
+                git(seed_dir, "add", "-A")
+                git(seed_dir, "commit", "-m", "v2")
+                git(seed_dir, "push", "origin", "main")
+
+                r1 = await updater.check_and_update(trigger_restart=True)
+                self.assertTrue(r1["ok"])
+                self.assertTrue(r1["updated"])
+                self.assertEqual(r1["status"], "updated_restarting")
+                self.assertEqual(r1["clients_notified"], 1)
+                self.assertEqual(restarts["count"], 1)
+                self.assertIn("VALUE = 2", (clone_dir / "server" / "main.py").read_text(encoding="utf-8"))
+                self.assertTrue((clone_dir / "server" / ".env").exists())
+                self.assertEqual(len(ws.sent), 1)
+                self.assertEqual(ws.sent[0]["type"], "server_restarting")
+                self.assertEqual(ws.closed[0], 1012)
+
+                # 3. Push broken Python syntax -> rolls back automatically and does NOT restart
+                (seed_dir / "server" / "main.py").write_text("def broken(:\n", encoding="utf-8")
+                git(seed_dir, "add", "-A")
+                git(seed_dir, "commit", "-m", "broken")
+                git(seed_dir, "push", "origin", "main")
+
+                r2 = await updater.check_and_update(trigger_restart=True)
+                self.assertFalse(r2["ok"])
+                self.assertFalse(r2["updated"])
+                self.assertEqual(r2["status"], "rollback_syntax_error")
+                self.assertEqual(restarts["count"], 1)
+                self.assertIn("VALUE = 2", (clone_dir / "server" / "main.py").read_text(encoding="utf-8"))
+
+                # 4. Dirty tracked working tree -> skips cleanly without overwriting local edit
+                (seed_dir / "server" / "main.py").write_text("VALUE = 3\n", encoding="utf-8")
+                git(seed_dir, "add", "-A")
+                git(seed_dir, "commit", "-m", "v3")
+                git(seed_dir, "push", "origin", "main")
+                (clone_dir / "server" / "main.py").write_text("VALUE = 999\n", encoding="utf-8")
+
+                r3 = await updater.check_and_update(trigger_restart=True)
+                self.assertFalse(r3["ok"])
+                self.assertEqual(r3["status"], "skipped_dirty_tree")
+                self.assertIn("VALUE = 999", (clone_dir / "server" / "main.py").read_text(encoding="utf-8"))
+
+        asyncio.run(run_git_scenarios())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

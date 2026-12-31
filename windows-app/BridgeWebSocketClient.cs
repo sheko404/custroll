@@ -12,6 +12,8 @@ public sealed class BridgeWebSocketClient : IDisposable
     private CancellationTokenSource? _cts;
     private Task? _loopTask;
     private volatile ClientWebSocket? _activeWs;
+    private volatile bool _serverRestarting;
+    private int _requestedReconnectDelaySec = 2;
 
     public BridgeWebSocketClient(WindowsBridgeController controller)
     {
@@ -129,6 +131,8 @@ public sealed class BridgeWebSocketClient : IDisposable
                 _activeWs = ws;
 
                 backoffSec = 2;
+                _serverRestarting = false;
+                _requestedReconnectDelaySec = 2;
                 BridgeConfig.ConnectionStatus = "Connected";
                 BridgeConfig.Log("Connected to bridge server.");
 
@@ -153,8 +157,17 @@ public sealed class BridgeWebSocketClient : IDisposable
             }
             catch (Exception ex)
             {
-                BridgeConfig.ConnectionStatus = $"Error: {ex.Message}";
-                BridgeConfig.Log($"Connection error: {ex.Message}");
+                if (_serverRestarting)
+                {
+                    backoffSec = Math.Clamp(_requestedReconnectDelaySec, 1, 2);
+                    BridgeConfig.ConnectionStatus = "Reconnecting (server update)...";
+                    BridgeConfig.Log("Waiting for server restart to finish...");
+                }
+                else
+                {
+                    BridgeConfig.ConnectionStatus = $"Error: {ex.Message}";
+                    BridgeConfig.Log($"Connection error: {ex.Message}");
+                }
             }
             finally
             {
@@ -162,11 +175,21 @@ public sealed class BridgeWebSocketClient : IDisposable
             }
 
             if (ct.IsCancellationRequested) break;
-            BridgeConfig.ConnectionStatus = $"Reconnecting in {backoffSec}s...";
-            BridgeConfig.Log($"Reconnecting in {backoffSec}s...");
+            if (_serverRestarting)
+            {
+                backoffSec = Math.Clamp(_requestedReconnectDelaySec, 1, 2);
+                BridgeConfig.ConnectionStatus = "Reconnecting (server update)...";
+                BridgeConfig.Log($"Server updated — reconnecting in {backoffSec}s...");
+            }
+            else
+            {
+                BridgeConfig.ConnectionStatus = $"Reconnecting in {backoffSec}s...";
+                BridgeConfig.Log($"Reconnecting in {backoffSec}s...");
+            }
             try { await Task.Delay(TimeSpan.FromSeconds(backoffSec), ct); }
             catch (OperationCanceledException) { break; }
-            backoffSec = Math.Min(15, backoffSec * 2);
+            if (!_serverRestarting)
+                backoffSec = Math.Min(15, backoffSec * 2);
         }
     }
 
@@ -182,8 +205,18 @@ public sealed class BridgeWebSocketClient : IDisposable
                 result = await ws.ReceiveAsync(buffer, ct);
                 if (result.MessageType == WebSocketMessageType.Close)
                 {
-                    BridgeConfig.ConnectionStatus = $"Disconnected ({(int?)result.CloseStatus ?? 0})";
-                    BridgeConfig.Log($"Closed: {result.CloseStatus} {result.CloseStatusDescription}");
+                    int closeCode = (int?)result.CloseStatus ?? 0;
+                    if (closeCode == 1012 || _serverRestarting)
+                    {
+                        _serverRestarting = true;
+                        BridgeConfig.ConnectionStatus = "Reconnecting (server update)...";
+                        BridgeConfig.Log($"Server restarting ({closeCode} {result.CloseStatusDescription}); reconnecting automatically...");
+                    }
+                    else
+                    {
+                        BridgeConfig.ConnectionStatus = $"Disconnected ({closeCode})";
+                        BridgeConfig.Log($"Closed: {result.CloseStatus} {result.CloseStatusDescription}");
+                    }
                     return;
                 }
                 ms.Write(buffer, 0, result.Count);
@@ -218,6 +251,15 @@ public sealed class BridgeWebSocketClient : IDisposable
             {
                 var cid = root.TryGetProperty("challenge_id", out var cidEl) ? cidEl.GetString() ?? "" : "";
                 TwoFactorManager.HandleIncomingCancel(cid);
+                return;
+            }
+            if (type == "server_restarting")
+            {
+                int delayMs = root.TryGetProperty("reconnect_delay_ms", out var dEl) && dEl.TryGetInt32(out var ms) ? ms : 1500;
+                _serverRestarting = true;
+                _requestedReconnectDelaySec = Math.Clamp((delayMs + 999) / 1000, 1, 5);
+                BridgeConfig.ConnectionStatus = "Reconnecting (server update)...";
+                BridgeConfig.Log("Server is updating and restarting — reconnecting automatically...");
                 return;
             }
             if (type != "command") return;
