@@ -22,9 +22,9 @@ If your server boots from an **existing** `server/codes.json` that contains lega
    - **Upgraded install that already has `_pairing_secret` in `codes.json`**:
      An upgraded install that already ran v4.0+ once already has `_pairing_secret` saved inside `server/codes.json` (mode `0600`) and **will not print a new secret on subsequent boots**. Read it directly on the server with:
      ```bash
-     python3 -c 'import json; print(json.load(open("server/codes.json"))["_pairing_secret"])'
+     jq -r ._pairing_secret server/codes.json
      ```
-     *(Or `jq -r ._pairing_secret server/codes.json`.)*
+     *(Or `grep _pairing_secret server/codes.json`.)*
    - **First boot without `CUSTROLL_PAIRING_SECRET`**: the server auto-generates a pairing secret, prints it once to stdout with the `codes.json` path, and saves it as `_pairing_secret` in `server/codes.json`.
 
 2. **Open the Custroll app** on Android or Windows and go to **Settings**.

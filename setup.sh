@@ -6,7 +6,7 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SERVER_DIR="$SCRIPT_DIR/server"
-VENV_DIR="$SERVER_DIR/venv"
+SERVER_BIN="$SERVER_DIR/target/release/custroll-server"
 ENV_FILE="$SERVER_DIR/.env"
 SERVICE_NAME="custroll"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
@@ -64,23 +64,38 @@ load_env_value() {
     echo "$fallback"
 }
 
+ensure_rust_toolchain() {
+    if [ -f "$HOME/.cargo/env" ]; then
+        # shellcheck disable=SC1090
+        . "$HOME/.cargo/env"
+    fi
+    if ! command -v cargo >/dev/null 2>&1; then
+        echo "Installing Rust toolchain via rustup..."
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+        # shellcheck disable=SC1090
+        . "$HOME/.cargo/env"
+    fi
+}
+
 step_install_dependencies() {
     echo ""
     echo "=== Step 2: Install System Dependencies ==="
     if command -v apt-get >/dev/null 2>&1; then
         echo "Updating apt package list..."
         run_root apt-get update -y
-        echo "Installing Python 3, venv, pip, git, curl, nginx, and certbot..."
+        echo "Installing build-essential, pkg-config, git, curl, nginx, and certbot..."
         run_root apt-get install -y \
-            python3 python3-venv python3-pip \
+            build-essential pkg-config \
             git curl unzip ca-certificates \
             nginx certbot python3-certbot-nginx
-        echo "System dependencies installed successfully."
+        ensure_rust_toolchain
+        echo "System dependencies and Rust toolchain installed successfully."
     elif command -v dnf >/dev/null 2>&1; then
-        run_root dnf install -y python3 python3-pip git curl unzip nginx certbot python3-certbot-nginx
-        echo "System dependencies installed successfully."
+        run_root dnf install -y gcc gcc-c++ make pkgconfig git curl unzip nginx certbot python3-certbot-nginx
+        ensure_rust_toolchain
+        echo "System dependencies and Rust toolchain installed successfully."
     else
-        echo "Unsupported package manager. Please install python3, python3-venv, git, curl, nginx, and certbot manually."
+        echo "Unsupported package manager. Please install a C linker, Rust (rustup), git, curl, nginx, and certbot manually."
         return 1
     fi
 
@@ -97,14 +112,14 @@ step_install_dependencies() {
 
 step_configure_server_and_service() {
     echo ""
-    echo "=== Step 4: Configure Custroll Server (.env, Python venv, systemd) ==="
+    echo "=== Step 4: Configure Custroll Rust Server (.env, cargo build --release, systemd) ==="
 
     if [ ! -d "$SERVER_DIR" ]; then
         echo "Error: server directory not found at $SERVER_DIR"
         return 1
     fi
 
-    local cur_url cur_host cur_port cur_repo cur_geoip cur_autoupd cur_autoupd_int cur_branch
+    local cur_url cur_host cur_port cur_repo cur_geoip cur_autoupd cur_autoupd_int cur_branch cur_pair_secret
     cur_url="$(load_env_value PUBLIC_BASE_URL "https://bridge.example.com")"
     cur_host="$(load_env_value HOST "127.0.0.1")"
     cur_port="$(load_env_value PORT "8765")"
@@ -115,7 +130,7 @@ step_configure_server_and_service() {
     cur_branch="$(load_env_value AUTO_UPDATE_BRANCH "main")"
     cur_pair_secret="$(load_env_value CUSTROLL_PAIRING_SECRET "")"
     if [ -z "$cur_pair_secret" ]; then
-        cur_pair_secret="cpair_$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+        cur_pair_secret="cpair_$(head -c 24 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')"
     fi
 
     local pub_url host port gh_repo geoip autoupd autoupd_int branch pair_secret
@@ -125,7 +140,7 @@ step_configure_server_and_service() {
     port="$(prompt_default "Internal listen port" "$cur_port")"
     gh_repo="$(prompt_default "GitHub repository for app updates" "$cur_repo")"
     geoip="$(prompt_default "Enable GeoIP city lookup for 2FA alerts (1=yes, 0=no)" "$cur_geoip")"
-    autoupd="$(prompt_default "Enable opt-in automatic server self-updates (0=off [recommended], 1=on)" "$cur_autoupd")"
+    autoupd="$(prompt_default "Enable automatic server self-updates from origin/main (1=on, 0=off)" "$cur_autoupd")"
     autoupd_int="$(prompt_default "Server auto-update check interval in seconds" "$cur_autoupd_int")"
     branch="$(prompt_default "Git branch to track for server auto-updates" "$cur_branch")"
     pair_secret="$(prompt_default "Server pairing secret for enrolling devices (keep private)" "$cur_pair_secret")"
@@ -142,28 +157,25 @@ AUTO_UPDATE_ENABLED=${autoupd}
 AUTO_UPDATE_INTERVAL_SECONDS=${autoupd_int}
 AUTO_UPDATE_REMOTE=origin
 AUTO_UPDATE_BRANCH=${branch}
-AUTO_UPDATE_INSTALL_DEPS=1
 AUTO_UPDATE_DRAIN_TIMEOUT_SECONDS=60
 EOF
     chmod 600 "$ENV_FILE"
     echo "Saved configuration to $ENV_FILE."
 
-    echo "Setting up Python virtual environment at $VENV_DIR..."
-    if [ ! -d "$VENV_DIR" ]; then
-        python3 -m venv "$VENV_DIR"
-    fi
-    "$VENV_DIR/bin/pip" install --upgrade pip -q
-    "$VENV_DIR/bin/pip" install -r "$SERVER_DIR/requirements.txt"
-    echo "Python dependencies installed."
+    ensure_rust_toolchain
+    echo "Building optimized Rust server binary (cargo build --release)..."
+    (cd "$SERVER_DIR" && cargo build --release)
+    echo "Rust server binary built at $SERVER_BIN."
 
-    local run_user
+    local run_user cargo_bin_dir
     run_user="${SUDO_USER:-$(whoami)}"
+    cargo_bin_dir="$(dirname "$(command -v cargo)")"
     echo "Creating systemd service at $SERVICE_FILE (running as user: $run_user)..."
     local tmp_unit
     tmp_unit="$(mktemp)"
     cat > "$tmp_unit" <<EOF
 [Unit]
-Description=Custroll AI Bridge Server
+Description=Custroll AI Bridge Server (Rust)
 After=network-online.target
 Wants=network-online.target
 
@@ -171,8 +183,9 @@ Wants=network-online.target
 Type=simple
 User=${run_user}
 WorkingDirectory=${SERVER_DIR}
+Environment="PATH=${cargo_bin_dir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 EnvironmentFile=${ENV_FILE}
-ExecStart=${VENV_DIR}/bin/uvicorn main:app --host ${host} --port ${port} --proxy-headers --forwarded-allow-ips='127.0.0.1,::1'
+ExecStart=${SERVER_BIN} --host ${host} --port ${port}
 Restart=always
 RestartSec=2
 LimitNOFILE=65536
@@ -298,13 +311,11 @@ step_manage_codes() {
         1)
             local label
             label="$(prompt_default "Label for this pairing code" "my-device")"
-            if curl -fsS -X POST "http://${host}:${port}/api/codes/new" \
-                -H "Content-Type: application/json" \
-                -d "{\"label\":\"${label}\"}" 2>/dev/null; then
-                echo ""
+            if [ -x "$SERVER_BIN" ]; then
+                "$SERVER_BIN" --server-dir "$SERVER_DIR" codes new "$label"
+                run_root systemctl restart "$SERVICE_NAME" 2>/dev/null || true
             else
-                echo "Server is not responding on http://${host}:${port}. Generating directly via Python..."
-                "$VENV_DIR/bin/python" -c "import sys; sys.path.insert(0, '$SERVER_DIR'); from auth import CodeStore; s = CodeStore(); print('New code:', s.create_code(label='$label'))"
+                echo "Server binary not built yet. Run Step 4 first."
             fi
             ;;
         2)
@@ -319,8 +330,12 @@ step_manage_codes() {
             local code_to_revoke
             read -r -p "Enter 8-character code to revoke: " code_to_revoke
             if [ -n "$code_to_revoke" ]; then
-                "$VENV_DIR/bin/python" -c "import sys; sys.path.insert(0, '$SERVER_DIR'); from auth import CodeStore; s = CodeStore(); ok = s.revoke('$code_to_revoke'); print('Revoked.' if ok else 'Code not found.')"
-                run_root systemctl restart "$SERVICE_NAME" 2>/dev/null || true
+                if [ -x "$SERVER_BIN" ]; then
+                    "$SERVER_BIN" --server-dir "$SERVER_DIR" codes revoke "$code_to_revoke"
+                    run_root systemctl restart "$SERVICE_NAME" 2>/dev/null || true
+                else
+                    echo "Server binary not built yet. Run Step 4 first."
+                fi
             fi
             ;;
         0) return 0 ;;
@@ -415,11 +430,12 @@ step_status_and_tests() {
     fi
 
     echo ""
-    echo "--- Server Unit Tests ---"
-    if [ -x "$VENV_DIR/bin/python" ]; then
-        (cd "$SERVER_DIR" && "$VENV_DIR/bin/python" -m unittest test_unit.py -v)
+    echo "--- Server Unit & Integration Tests (Rust) ---"
+    ensure_rust_toolchain
+    if command -v cargo >/dev/null 2>&1; then
+        (cd "$SERVER_DIR" && cargo test -- --test-threads=1)
     else
-        echo "Python venv not installed yet. Run Step 4 first."
+        echo "Rust/cargo not installed yet. Run Step 2 or Step 4 first."
     fi
 
     echo ""
@@ -436,14 +452,13 @@ step_update_from_github() {
         return 1
     fi
     (cd "$SCRIPT_DIR" && git pull --ff-only)
-    if [ -x "$VENV_DIR/bin/pip" ]; then
-        "$VENV_DIR/bin/pip" install -r "$SERVER_DIR/requirements.txt" -q
-    fi
+    ensure_rust_toolchain
+    (cd "$SERVER_DIR" && cargo build --release)
     if run_root systemctl list-unit-files | grep -q "^${SERVICE_NAME}.service"; then
         run_root systemctl restart "$SERVICE_NAME"
-        echo "Custroll updated and restarted."
+        echo "Custroll Rust server rebuilt and restarted."
     else
-        echo "Repository updated."
+        echo "Repository updated and Rust server rebuilt."
     fi
 }
 
@@ -451,10 +466,10 @@ step_full_guided_setup() {
     echo ""
     echo "=== Step 1: Full Guided Server Setup ==="
     echo "This will:"
-    echo "  1. Install system dependencies (Python, Nginx, Certbot)"
-    echo "  2. Configure .env, Python virtual environment, and systemd service"
+    echo "  1. Install system dependencies (Rust toolchain, Nginx, Certbot)"
+    echo "  2. Configure .env, compile the Rust server (cargo build --release), and install systemd service"
     echo "  3. Configure your domain, Nginx WebSocket reverse proxy, and Let's Encrypt HTTPS"
-    echo "  4. Verify health and run server unit tests"
+    echo "  4. Verify health and run server tests"
     echo ""
     if ! prompt_yes_no "Proceed with full guided setup?" "Y"; then
         return 0
@@ -484,7 +499,7 @@ show_menu() {
     echo " 1. Full Guided Server Setup (Recommended)"
     echo " 2. Install System Dependencies"
     echo " 3. Configure Domain, Nginx & HTTPS (SSL)"
-    echo " 4. Configure Server (.env, venv, systemd)"
+    echo " 4. Configure Server (.env, Rust build, systemd)"
     echo " 5. Pairing Code Management"
     echo " 6. Install Optional Build Toolchains"
     echo " 7. Build Android APK / Windows EXE"

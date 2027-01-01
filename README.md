@@ -10,7 +10,7 @@ It combines an accessibility-first automation engine, real-time **Two-Factor Aut
 
 Custroll runs in three parts:
 
-1. **Self-Hosted Bridge Server (Python / FastAPI)** — Runs on your own Linux VPS or local machine. It accepts persistent WebSocket connections (`/ws/device`) from your Android and Windows devices, enforces per-code isolation and 2FA approval, relays files and scheduled calls, and exposes REST, MCP, and browser control endpoints to your AI agents.
+1. **Self-Hosted Bridge Server (Rust / axum / tokio)** — Runs on your own Linux VPS or local machine as a single compiled native binary (`custroll-server`). It accepts persistent WebSocket connections (`/ws/device`) from your Android and Windows devices, enforces per-code isolation and 2FA approval, relays files and scheduled calls, and exposes REST, MCP, and browser control endpoints to your AI agents.
 2. **Android Client** — Connects over WebSocket using Android's Accessibility Service (plus optional Notification Listener) to read merged multi-window UI trees, perform semantic clicks, typing, and complex touch gestures, answer incoming agent calls, and approve 2FA login prompts.
 3. **Windows Client** — Connects over WebSocket using a native NVDA-inspired hybrid UI Automation v3 (UIA3) and MSAA (`IAccessible`) engine, runs quietly in the system tray, receives incoming agent calls, and approves 2FA login prompts.
 
@@ -109,7 +109,7 @@ No private third-party server is hardcoded anywhere in Custroll. You host your o
     ```env
     AUTO_UPDATE_ENABLED=0
     ```
-  - When enabled, the updater refuses to run on a dirty tracked working tree (reporting which files are modified), validates Python syntax with `py_compile`, waits for in-flight commands to drain (retrying on the next cycle if drain times out), restarts reliably both under `systemd` and standalone, verifies `/health` on the server's actual bound port after restart (automatically rolling back to the previous commit if `/health` fails or if a new commit crashes before startup), logs commit hash, subject, and changed files (also written and flushed to the audit log), and notifies Android and Windows devices once the restart is verified.
+  - When enabled, the updater refuses to run on a dirty tracked working tree (reporting which files are modified), compiles the updated Rust binary via `cargo build --release` (backing up the prior binary to `custroll-server.prev` and rolling back immediately on build failure), waits for in-flight commands to drain (retrying on the next cycle if drain times out), restarts reliably both under `systemd` and standalone via a native detached restarter, verifies `/health` on the server's actual bound port after restart (automatically rolling back to the previous commit and binary if `/health` fails or if a new commit crashes before startup), logs commit hash, subject, and changed files (also written and flushed to the audit log), and notifies Android and Windows devices once the restart is verified.
   - **Updater state files & recovery**:
     - `server/pending_restart.json` — tracks an update that has been pulled and is awaiting command drain or post-restart `/health` verification (cleared automatically once healthy or after a successful rollback).
     - `server/boot_sentinel.json` — written before app startup and cleared on the first healthy `/health` response so a commit that crashes before reaching `lifespan` rolls back automatically on the next boot.
@@ -142,15 +142,15 @@ bash setup.sh
 
 `setup.sh` opens a plain-text, numbered interactive menu:
 
-1. **Full Guided Server Setup (Recommended)** — Runs dependencies, server `.env` + Python `venv` + `systemd` service, Nginx WebSocket reverse proxy + Let's Encrypt HTTPS, and health/unit-test verification end to end.
-2. **Install System Dependencies** — Installs Python 3, `venv`, `pip`, `git`, `curl`, `nginx`, and `certbot`, and optionally opens ports 80/443 in UFW.
+1. **Full Guided Server Setup (Recommended)** — Runs dependencies, server `.env` + Rust release build (`cargo build --release`) + `systemd` service, Nginx WebSocket reverse proxy + Let's Encrypt HTTPS, and health/test verification end to end.
+2. **Install System Dependencies** — Installs C build tools, Rust (`rustup`), `git`, `curl`, `nginx`, and `certbot`, and optionally opens ports 80/443 in UFW.
 3. **Configure Domain, Nginx & HTTPS (SSL)** — Creates a WebSocket-ready Nginx reverse proxy (`Upgrade`/`Connection` headers, 100 MB upload limit, 1-hour WebSocket timeouts) and obtains a free Let's Encrypt certificate.
-4. **Configure Server (`.env`, `venv`, `systemd`)** — Generates `server/.env`, installs Python dependencies, and enables/starts `custroll.service`.
-5. **Pairing Code Management** — Create, list, or revoke 8-character pairing codes directly on the server.
+4. **Configure Server (`.env`, Rust build, `systemd`)** — Generates `server/.env`, builds `server/target/release/custroll-server`, and enables/starts `custroll.service`.
+5. **Pairing Code Management** — Create, list, or revoke 8-character pairing codes directly via `custroll-server codes`.
 6. **Install Optional Build Toolchains** — Installs OpenJDK 17 + Android SDK 34 + Gradle 8.7 and/or the .NET 10 SDK if you want to compile apps on the server.
 7. **Build Android APK / Windows EXE** — Runs the source build scripts interactively.
-8. **Check Status, Health, Logs & Run Tests** — Inspects `systemd` status, checks `/health`, runs server unit tests, and optionally views recent logs.
-9. **Update Server from GitHub & Restart** — Pulls latest commits, updates Python requirements, and restarts `custroll.service`.
+8. **Check Status, Health, Logs & Run Tests** — Inspects `systemd` status, checks `/health`, runs `cargo test`, and optionally views recent logs.
+9. **Update Server from GitHub & Restart** — Pulls latest commits, rebuilds `cargo build --release`, and restarts `custroll.service`.
 0. **Exit**
 
 ---
@@ -179,16 +179,14 @@ bash setup.sh
 
 You can build and test every component of Custroll locally from this repository.
 
-### 1. Bridge Server (Python / FastAPI)
+### 1. Bridge Server (Rust / axum / tokio)
 
-**Prerequisites:** Python 3.11 or newer (`python3`, `python3-venv`, `pip`).
+**Prerequisites:** Rust stable toolchain (`rustc` + `cargo` via [rustup.rs](https://rustup.rs)) and a C linker (`build-essential` on Linux, MSVC Build Tools on Windows).
 
-1. Create a virtual environment and install dependencies:
+1. Build the optimized release binary:
    ```bash
    cd server
-   python3 -m venv venv
-   ./venv/bin/pip install --upgrade pip
-   ./venv/bin/pip install -r requirements.txt
+   cargo build --release
    ```
 2. Copy the sample environment file and set your public server URL:
    ```bash
@@ -197,11 +195,11 @@ You can build and test every component of Custroll locally from this repository.
    Edit `server/.env` and set `PUBLIC_BASE_URL` (for example `https://bridge.yourdomain.com`), `HOST` (`127.0.0.1`), `PORT` (`8765`), and optionally `GITHUB_REPO` (`sheko404/custroll`) or `TWO_FACTOR_GEOIP_ENABLED` (`1` or `0`).
 3. Run the server locally:
    ```bash
-   ./venv/bin/uvicorn main:app --host 127.0.0.1 --port 8765 --proxy-headers --forwarded-allow-ips='127.0.0.1,::1'
+   ./target/release/custroll-server --host 127.0.0.1 --port 8765
    ```
-4. Verify the server unit tests:
+4. Verify the server unit and integration tests (including standalone self-restart without a supervisor):
    ```bash
-   ./venv/bin/python -m unittest test_unit.py -v
+   cargo test -- --test-threads=1
    ```
 
 ### 2. Android App (Kotlin / Gradle)

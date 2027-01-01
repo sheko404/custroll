@@ -1,4 +1,4 @@
-# Python / Server runtime & secrets
+# Server runtime, secrets & Rust build artifacts
 server/.env
 server/codes.json
 server/two_factor.json
@@ -10,10 +10,9 @@ server/bad_commits.json
 server/boot_sentinel.json
 server/version.json
 server/windows_version.json
-server/venv/
-venv/
-__pycache__/
-*.py[cod]
+server/target/
+server/custroll-server.prev
+server/custroll-server.exe.prev
 *.log
 
 # Built binaries & releases
