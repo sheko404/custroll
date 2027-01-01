@@ -113,7 +113,7 @@ No private third-party server is hardcoded anywhere in Custroll. You host your o
 
 ## Download Pre-Built Apps
 
-Download the latest signed installers directly from [GitHub Releases](https://github.com/sheko404/custroll/releases/latest):
+Download the latest installers built automatically by GitHub Actions directly from [GitHub Releases](https://github.com/sheko404/custroll/releases/latest) (pushing any `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to test, build `custroll.apk`, `Custroll.exe`, version manifests, and `SHA256SUMS.txt`, and publish the release):
 
 - **Android 11+ (`.apk`)**: [Download custroll.apk](https://github.com/sheko404/custroll/releases/latest/download/custroll.apk)
 - **Windows 10/11 (`.exe`, requires [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0))**: [Download Custroll.exe](https://github.com/sheko404/custroll/releases/latest/download/Custroll.exe)

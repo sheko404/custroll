@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  server-tests:
+    name: Server Unit & E2E Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: server/requirements.txt
+
+      - name: Install server dependencies
+        run: pip install -r server/requirements.txt
+
+      - name: Validate setup.sh syntax
+        run: bash -n setup.sh
+
+      - name: Run server unit tests
+        working-directory: server
+        run: python -m unittest test_unit.py -v
+
+      - name: Run 2FA & credential separation E2E tests
+        working-directory: server
+        env:
+          CUSTROLL_PAIRING_SECRET: cpair_ci_e2e_secret
+          TEST_BASE_URL: http://127.0.0.1:18765
+          PUBLIC_BASE_URL: http://127.0.0.1:18765
+          AUTO_UPDATE_ENABLED: "0"
+          TWO_FACTOR_GEOIP_ENABLED: "0"
+        run: |
+          rm -f codes.json two_factor.json audit.jsonl audit.jsonl.* last_update_notice.json
+          uvicorn main:app --host 127.0.0.1 --port 18765 &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID 2>/dev/null || true; rm -f codes.json two_factor.json audit.jsonl audit.jsonl.* last_update_notice.json' EXIT
+          for i in $(seq 1 40); do
+            if curl -sf http://127.0.0.1:18765/health >/dev/null; then break; fi
+            sleep 0.25
+          done
+          python test_2fa_e2e.py
+
+      - name: Run bridge REST & MCP E2E tests
+        working-directory: server
+        env:
+          CUSTROLL_PAIRING_SECRET: cpair_ci_bridge_secret
+          TEST_BASE_URL: http://127.0.0.1:18766
+          PUBLIC_BASE_URL: http://127.0.0.1:18766
+          AUTO_UPDATE_ENABLED: "0"
+          TWO_FACTOR_GEOIP_ENABLED: "0"
+        run: |
+          rm -f codes.json two_factor.json audit.jsonl audit.jsonl.* last_update_notice.json
+          uvicorn main:app --host 127.0.0.1 --port 18766 &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID 2>/dev/null || true; rm -f codes.json two_factor.json audit.jsonl audit.jsonl.* last_update_notice.json' EXIT
+          for i in $(seq 1 40); do
+            if curl -sf http://127.0.0.1:18766/health >/dev/null; then break; fi
+            sleep 0.25
+          done
+          python test_bridge.py
+
+  android-tests:
+    name: Android Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Run Android unit tests
+        working-directory: android-app
+        run: gradle testDebugUnitTest --no-daemon
+
+  windows-build:
+    name: Windows Build Check
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Build Windows app & test project
+        run: |
+          dotnet build windows-app/Custroll.Windows.csproj -c Release
+          dotnet build windows-app-tests/Custroll.Windows.Tests.csproj -c Release

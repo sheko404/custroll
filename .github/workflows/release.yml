@@ -1,0 +1,228 @@
+name: Build and Publish Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create/publish (e.g. v4.0.1). Leave blank to use v<APP_VERSION>."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  test-server:
+    name: Verify Server Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: server/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r server/requirements.txt
+
+      - name: Validate setup.sh
+        run: bash -n setup.sh
+
+      - name: Run unit tests
+        working-directory: server
+        run: python -m unittest test_unit.py -v
+
+      - name: Run 2FA & Bridge E2E tests
+        working-directory: server
+        env:
+          AUTO_UPDATE_ENABLED: "0"
+          TWO_FACTOR_GEOIP_ENABLED: "0"
+        run: |
+          run_suite() {
+            local script="$1" port="$2" secret="$3"
+            rm -f codes.json two_factor.json audit.jsonl audit.jsonl.* last_update_notice.json
+            CUSTROLL_PAIRING_SECRET="$secret" PUBLIC_BASE_URL="http://127.0.0.1:$port" \
+              uvicorn main:app --host 127.0.0.1 --port "$port" &
+            local pid=$!
+            for i in $(seq 1 40); do
+              if curl -sf "http://127.0.0.1:$port/health" >/dev/null; then break; fi
+              sleep 0.25
+            done
+            CUSTROLL_PAIRING_SECRET="$secret" TEST_BASE_URL="http://127.0.0.1:$port" python "$script"
+            local rc=$?
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            rm -f codes.json two_factor.json audit.jsonl audit.jsonl.* last_update_notice.json
+            return $rc
+          }
+          run_suite test_2fa_e2e.py 18765 cpair_rel_e2e_secret
+          run_suite test_bridge.py 18766 cpair_rel_bridge_secret
+
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Run unit tests & build release APK
+        working-directory: android-app
+        run: |
+          gradle testDebugUnitTest assembleRelease \
+            -PcustrollGithubRepo="${{ github.repository }}" \
+            --no-daemon
+
+      - name: Package Android release artifact & version.json
+        run: |
+          mkdir -p dist-android
+          cp android-app/app/build/outputs/apk/release/app-release.apk dist-android/custroll.apk
+          python3 - <<'EOF'
+          import json, os, re
+          from pathlib import Path
+
+          gradle_txt = Path("android-app/app/build.gradle.kts").read_text(encoding="utf-8")
+          vc = int(re.search(r'versionCode\s*=\s*(\d+)', gradle_txt).group(1))
+          vn = re.search(r'versionName\s*=\s*"([^"]+)"', gradle_txt).group(1)
+          repo = os.environ["GITHUB_REPOSITORY"]
+          payload = {
+              "version_code": vc,
+              "version_name": vn,
+              "apk_url": f"https://github.com/{repo}/releases/latest/download/custroll.apk",
+              "notes": f"Custroll for Android v{vn} (built automatically by GitHub Actions).",
+          }
+          Path("dist-android/version.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+          print("Generated dist-android/version.json:", payload)
+          EOF
+          ls -lh dist-android/
+
+      - name: Upload Android build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release
+          path: dist-android/
+
+  build-windows:
+    name: Build Windows EXE
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Publish single-file Windows EXE
+        run: |
+          dotnet publish windows-app/Custroll.Windows.csproj `
+            -c Release `
+            -r win-x64 `
+            --no-self-contained `
+            -o dist-windows
+
+      - name: Verify PE header & generate windows_version.json
+        shell: pwsh
+        run: |
+          $exe = "dist-windows/Custroll.exe"
+          if (-not (Test-Path $exe)) { throw "Custroll.exe not found" }
+          $bytes = [System.IO.File]::ReadAllBytes($exe)
+          if ($bytes.Length -lt 1024 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+            throw "Invalid PE header in Custroll.exe"
+          }
+          $cfg = Get-Content -Raw "windows-app/BridgeConfig.cs"
+          $vn = [regex]::Match($cfg, 'AppVersion\s*=\s*"([^"]+)"').Groups[1].Value
+          $vc = [long]([regex]::Match($cfg, 'AppVersionCode\s*=\s*(\d+)').Groups[1].Value)
+          $repo = $env:GITHUB_REPOSITORY
+          $payload = @{
+            version_code = $vc
+            version_name = $vn
+            exe_url      = "https://github.com/$repo/releases/latest/download/Custroll.exe"
+            notes        = "Custroll for Windows v$vn (built automatically by GitHub Actions)."
+          } | ConvertTo-Json -Depth 4
+          Set-Content -Path "dist-windows/windows_version.json" -Value $payload -Encoding UTF8
+          Get-ChildItem dist-windows/
+
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: |
+            dist-windows/Custroll.exe
+            dist-windows/windows_version.json
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [test-server, build-android, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Compute SHA-256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum custroll.apk Custroll.exe version.json windows_version.json > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Determine release tag
+        id: tag
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            VER=$(python3 -c 'import re; from pathlib import Path; print(re.search(r"APP_VERSION\s*=\s*\"([^\"]+)\"", Path("server/main.py").read_text()).group(1))')
+            TAG="v${VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Publishing release for tag: ${TAG}"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              release-assets/custroll.apk \
+              release-assets/Custroll.exe \
+              release-assets/version.json \
+              release-assets/windows_version.json \
+              release-assets/SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create "$TAG" \
+              release-assets/custroll.apk \
+              release-assets/Custroll.exe \
+              release-assets/version.json \
+              release-assets/windows_version.json \
+              release-assets/SHA256SUMS.txt \
+              --title "Custroll ${TAG}" \
+              --generate-notes
+          fi
