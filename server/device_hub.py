@@ -38,6 +38,8 @@ class DeviceSession:
     connected_at: float = field(default_factory=time.time)
     last_seen: float = field(default_factory=time.time)
     pending: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
+    active_commands: int = 0
+    idle_notify_task: asyncio.Task[None] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -210,6 +212,38 @@ class DeviceHub:
             if not fut.done():
                 fut.set_result(payload)
 
+    async def _send_control_state(
+        self,
+        session: DeviceSession,
+        active: bool,
+        command: str = "",
+        agent_name: str = "",
+    ) -> None:
+        try:
+            await session.websocket.send_json({
+                "type": "agent_control_state",
+                "active": active,
+                "command": command,
+                "agent_name": agent_name,
+                "timestamp": int(time.time()),
+            })
+        except Exception:
+            pass
+
+    def _schedule_idle_control_clear(self, session: DeviceSession, delay_sec: float = 4.0) -> None:
+        if session.idle_notify_task is not None and not session.idle_notify_task.done():
+            session.idle_notify_task.cancel()
+
+        async def _clear_later() -> None:
+            try:
+                await asyncio.sleep(delay_sec)
+                if session.active_commands == 0:
+                    await self._send_control_state(session, active=False)
+            except asyncio.CancelledError:
+                pass
+
+        session.idle_notify_task = asyncio.create_task(_clear_later())
+
     async def send_command(
         self,
         owner_code: str,
@@ -217,12 +251,18 @@ class DeviceHub:
         params: dict[str, Any] | None = None,
         device_id: str | None = None,
         timeout: float = 20.0,
+        agent_name: str = "",
     ) -> dict[str, Any]:
         session = self.resolve_device(owner_code=owner_code, device_id=device_id)
         req_id = uuid.uuid4().hex
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         session.pending[req_id] = fut
+
+        if session.idle_notify_task is not None and not session.idle_notify_task.done():
+            session.idle_notify_task.cancel()
+        session.active_commands += 1
+        await self._send_control_state(session, active=True, command=command, agent_name=agent_name)
 
         message = {
             "id": req_id,
@@ -240,6 +280,10 @@ class DeviceHub:
         except Exception:
             session.pending.pop(req_id, None)
             raise
+        finally:
+            session.active_commands = max(0, session.active_commands - 1)
+            if session.active_commands == 0:
+                self._schedule_idle_control_clear(session)
 
 
 hub = DeviceHub()

@@ -28,6 +28,8 @@
     <Compile Include="..\windows-app\AllowDurationDialog.cs" />
     <Compile Include="..\windows-app\TwoFactorApprovalForm.cs" />
     <Compile Include="..\windows-app\CoordinateMapper.cs" />
+    <Compile Include="..\windows-app\ControlStatusOverlayForm.cs" />
+    <Compile Include="..\windows-app\AuditLogManager.cs" />
     <Compile Include="..\windows-app\UpdateDialogForm.cs" />
   </ItemGroup>
 </Project>

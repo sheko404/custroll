@@ -24,6 +24,8 @@ public sealed class MainForm : Form
     private readonly Button _settingsBtn;
     private readonly Panel _pending2faBannerWrap;
     private readonly Button _pending2faBannerBtn;
+    private readonly Panel _agentActiveBannerWrap;
+    private readonly Button _agentActiveBannerBtn;
     private readonly Button _updateBannerBtn;
     private readonly Panel _updateBannerWrap;
     private readonly Button _connectBtn;
@@ -39,6 +41,9 @@ public sealed class MainForm : Form
     private enum TrayBalloonAction { None, UpdateAvailable, IncomingCall, TwoFactorAuth }
 
     private TwoFactorApprovalForm? _active2faForm;
+    private ControlStatusOverlayForm? _controlOverlay;
+    private const int StopHotkeyId = 0x5109;
+    private bool _hotkeyRegistered;
 
     private readonly WindowsBridgeController _controller;
     private readonly BridgeWebSocketClient _wsClient;
@@ -130,6 +135,23 @@ public sealed class MainForm : Form
         _pending2faBannerBtn.FlatAppearance.BorderSize = 0;
         _pending2faBannerBtn.Click += (_, _) => OpenTwoFactorApprovalDialog();
         _pending2faBannerWrap.Controls.Add(_pending2faBannerBtn);
+
+        // Active agent control banner (visible whenever an agent is actively controlling this PC)
+        _agentActiveBannerWrap = new Panel { Dock = DockStyle.Top, Height = 44, Padding = new Padding(0, 6, 0, 2), Visible = false };
+        _agentActiveBannerBtn = new Button
+        {
+            Text = "Agent Is Controlling This PC — Click or Press Hotkey to Stop",
+            AccessibleName = "Agent Active Control Stop Banner",
+            Dock = DockStyle.Fill,
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Color.FromArgb(185, 28, 28),
+            ForeColor = Color.White,
+            Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+            Cursor = Cursors.Hand
+        };
+        _agentActiveBannerBtn.FlatAppearance.BorderSize = 0;
+        _agentActiveBannerBtn.Click += (_, _) => EmergencyDisconnect();
+        _agentActiveBannerWrap.Controls.Add(_agentActiveBannerBtn);
 
         // Update available banner (hidden unless a background check discovers a newer version; manual check lives in Settings)
         _updateBannerWrap = new Panel { Dock = DockStyle.Top, Height = 44, Padding = new Padding(0, 6, 0, 4), Visible = false };
@@ -265,6 +287,7 @@ public sealed class MainForm : Form
         root.Controls.Add(_runInBgWrap);
         root.Controls.Add(connectWrap);
         root.Controls.Add(_updateBannerWrap);
+        root.Controls.Add(_agentActiveBannerWrap);
         root.Controls.Add(_pending2faBannerWrap);
         root.Controls.Add(header);
         Controls.Add(root);
@@ -279,11 +302,7 @@ public sealed class MainForm : Form
         trayMenu.Items.Add(_trayPending2faItem);
         trayMenu.Items.Add("Open Window", null, (_, _) => RestoreFromSystemTray());
         trayMenu.Items.Add("Settings...", null, (_, _) => { RestoreFromSystemTray(); OpenSettingsDialog(); });
-        _trayDisconnectItem = new ToolStripMenuItem("Disconnect", null, (_, _) =>
-        {
-            if (BridgeConfig.IsBridgeRunning) _wsClient.Stop();
-            RefreshUi();
-        });
+        _trayDisconnectItem = new ToolStripMenuItem("Disconnect", null, (_, _) => EmergencyDisconnect());
         trayMenu.Items.Add(_trayDisconnectItem);
         trayMenu.Items.Add(new ToolStripSeparator());
         trayMenu.Items.Add("Exit", null, (_, _) =>
@@ -377,7 +396,7 @@ public sealed class MainForm : Form
 
             if (string.IsNullOrWhiteSpace(BridgeConfig.GetHttpBaseUrl()))
                 ShowServerNotConfiguredPrompt();
-            else if (string.IsNullOrWhiteSpace(BridgeConfig.GetToken()))
+            else if (string.IsNullOrWhiteSpace(BridgeConfig.GetDeviceSecret()) || string.IsNullOrWhiteSpace(BridgeConfig.GetToken()))
                 await RequestNewCodeAsync();
             else
                 _promptBox.Text = BuildAgentPrompt(BridgeConfig.GetToken());
@@ -442,6 +461,79 @@ public sealed class MainForm : Form
             else
                 _ = RequestNewCodeAsync();
         }
+        RegisterGlobalStopHotkey();
+    }
+
+    private void EmergencyDisconnect()
+    {
+        if (BridgeConfig.IsBridgeRunning)
+        {
+            _wsClient.Stop();
+            try { SystemSounds.Hand.Play(); } catch { }
+            BridgeConfig.Log($"Emergency stop triggered ({BridgeConfig.GetStopHotkey()}). Disconnected.");
+        }
+        BridgeConfig.SetAgentControlling(false);
+        HideControlOverlay();
+        RefreshUi();
+    }
+
+    private void RegisterGlobalStopHotkey()
+    {
+        if (!IsHandleCreated || IsDisposed) return;
+        UnregisterGlobalStopHotkey();
+        var spec = BridgeConfig.GetStopHotkey();
+        if (BridgeConfig.TryParseHotkey(spec, out uint mods, out uint vk))
+        {
+            _hotkeyRegistered = NativeWin32.RegisterHotKey(Handle, StopHotkeyId, mods, vk);
+            if (_hotkeyRegistered)
+                BridgeConfig.Log($"Global emergency stop hotkey registered: {spec}");
+        }
+    }
+
+    private void UnregisterGlobalStopHotkey()
+    {
+        if (_hotkeyRegistered && IsHandleCreated)
+        {
+            try { NativeWin32.UnregisterHotKey(Handle, StopHotkeyId); } catch { }
+            _hotkeyRegistered = false;
+        }
+    }
+
+    private void ShowOrUpdateControlOverlay(string summary)
+    {
+        if (_controlOverlay == null || _controlOverlay.IsDisposed)
+        {
+            _controlOverlay = new ControlStatusOverlayForm(() =>
+            {
+                if (IsHandleCreated && !IsDisposed)
+                    BeginInvoke(EmergencyDisconnect);
+            });
+        }
+        _controlOverlay.UpdateIndicator(summary, BridgeConfig.GetStopHotkey());
+        if (!_controlOverlay.Visible)
+            _controlOverlay.Show();
+    }
+
+    private void HideControlOverlay()
+    {
+        if (_controlOverlay != null && !_controlOverlay.IsDisposed && _controlOverlay.Visible)
+            _controlOverlay.Hide();
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        RegisterGlobalStopHotkey();
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == NativeWin32.WM_HOTKEY && m.WParam.ToInt32() == StopHotkeyId)
+        {
+            EmergencyDisconnect();
+            return;
+        }
+        base.WndProc(ref m);
     }
 
     private void OpenTwoFactorApprovalDialog()
@@ -493,7 +585,7 @@ public sealed class MainForm : Form
                 OpenSettingsDialog();
                 return;
             }
-            if (string.IsNullOrWhiteSpace(BridgeConfig.GetToken()))
+            if (string.IsNullOrWhiteSpace(BridgeConfig.GetDeviceSecret()) || string.IsNullOrWhiteSpace(BridgeConfig.GetToken()))
             {
                 _ = RequestNewCodeAsync();
                 return;
@@ -569,11 +661,11 @@ public sealed class MainForm : Form
             $"My private 8-character Windows pairing code is: {code}",
             "",
             "1. Browser control:",
-            $"   Open: {baseUrl}/control?code={code}",
+            $"   Open: {baseUrl}/control (enter your 8-character code on the page)",
             "",
             "2. HTTP / curl API (text-first, deterministic, strict tree_generation guard):",
-            $"   Full guide & coordinate rules: {baseUrl}/agent-guide?code={code}",
-            $"   Auth header: Authorization: Bearer {code}",
+            $"   Full guide & coordinate rules: GET {baseUrl}/agent-guide (with Authorization header)",
+            $"   Auth header: Authorization: Bearer {code} (never pass the code in URL query strings)",
             $"   - GET {baseUrl}/api/about | GET {baseUrl}/api/device_info | GET {baseUrl}/api/state",
             $"   - GET {baseUrl}/api/screen?format=text (NVDA-style hybrid UIA3 + MSAA/IAccessible tree with Chromium/Electron wake-up, stable keys, tree_generation; falls back to screenshot + mouse tap when accessibility_coverage='sparse')",
             $"   - GET {baseUrl}/api/find?text=... | GET {baseUrl}/api/packages?q=...",
@@ -613,29 +705,73 @@ public sealed class MainForm : Form
             return;
         }
         var devName = BridgeConfig.GetDeviceName();
+        var devId = BridgeConfig.GetDeviceId();
+        var devSecret = BridgeConfig.GetDeviceSecret();
+        var pairingSecret = BridgeConfig.GetPairingSecret();
+
+        if (string.IsNullOrWhiteSpace(devSecret) && string.IsNullOrWhiteSpace(pairingSecret))
+        {
+            _promptBox.Text = $"Enter your Server Pairing Secret in Settings to pair this PC with {httpBase}.";
+            return;
+        }
+
         try
         {
-            // Dedicated Windows pairing code (strictly separate from any Android device code)
-            var payload = JsonSerializer.Serialize(new { label = $"windows-{devName}" });
-            using var resp = await Http.PostAsync($"{httpBase}/api/codes/new", new StringContent(payload, Encoding.UTF8, "application/json"));
-            resp.EnsureSuccessStatusCode();
-            var body = await resp.Content.ReadAsStringAsync();
-            using var doc = JsonDocument.Parse(body);
-            var code = (doc.RootElement.GetProperty("code").GetString() ?? "").Trim().ToUpperInvariant();
-            BridgeConfig.Save(BridgeConfig.GetServerUrl(), code, devName);
-            _promptBox.Text = BuildAgentPrompt(code);
-            // Sync default Two-Factor Authentication setting (enabled by default) immediately
-            await TwoFactorManager.SyncSettingToServerAsync(BridgeConfig.GetTwoFactorEnabled());
+            HttpRequestMessage req;
+            if (!string.IsNullOrWhiteSpace(devSecret))
+            {
+                var payload = JsonSerializer.Serialize(new { label = $"windows-{devName}" });
+                req = new HttpRequestMessage(HttpMethod.Post, $"{httpBase}/api/codes/new")
+                {
+                    Content = new StringContent(payload, Encoding.UTF8, "application/json")
+                };
+                req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {devSecret}");
+                req.Headers.TryAddWithoutValidation("X-Custroll-Device-Secret", devSecret);
+            }
+            else
+            {
+                var payload = JsonSerializer.Serialize(new { label = $"windows-{devName}", device_id = devId });
+                req = new HttpRequestMessage(HttpMethod.Post, $"{httpBase}/api/devices/pair")
+                {
+                    Content = new StringContent(payload, Encoding.UTF8, "application/json")
+                };
+                req.Headers.TryAddWithoutValidation("X-Custroll-Pairing-Secret", pairingSecret);
+            }
+
+            using (req)
+            using (var resp = await Http.SendAsync(req))
+            {
+                resp.EnsureSuccessStatusCode();
+                var body = await resp.Content.ReadAsStringAsync();
+                using var doc = JsonDocument.Parse(body);
+                var code = (doc.RootElement.GetProperty("code").GetString() ?? "").Trim().ToUpperInvariant();
+                if (doc.RootElement.TryGetProperty("device_secret", out var secEl))
+                {
+                    var returnedSecret = (secEl.GetString() ?? "").Trim();
+                    if (!string.IsNullOrEmpty(returnedSecret))
+                        BridgeConfig.SetDeviceSecret(returnedSecret);
+                }
+                if (doc.RootElement.TryGetProperty("device_id", out var idEl))
+                {
+                    var returnedId = (idEl.GetString() ?? "").Trim();
+                    if (!string.IsNullOrEmpty(returnedId))
+                        BridgeConfig.SetDeviceId(returnedId);
+                }
+                BridgeConfig.Save(BridgeConfig.GetServerUrl(), code, devName);
+                _promptBox.Text = BuildAgentPrompt(code);
+                // Sync default Two-Factor Authentication setting (enabled by default) immediately
+                await TwoFactorManager.SyncSettingToServerAsync(BridgeConfig.GetTwoFactorEnabled());
+            }
         }
         catch (Exception ex)
         {
-            _promptBox.Text = $"Could not reach Custroll server ({httpBase}). Check internet and reopen app.{Environment.NewLine}Error: {ex.Message}";
+            _promptBox.Text = $"Could not pair with Custroll server ({httpBase}). Check your Server URL and Pairing Secret in Settings.{Environment.NewLine}Error: {ex.Message}";
         }
     }
 
     private async Task RotateCodeAsync()
     {
-        var curCode = BridgeConfig.GetToken();
+        var devSecret = BridgeConfig.GetDeviceSecret();
         var httpBase = BridgeConfig.GetHttpBaseUrl();
         if (string.IsNullOrWhiteSpace(httpBase))
         {
@@ -643,25 +779,22 @@ public sealed class MainForm : Form
             OpenSettingsDialog();
             return;
         }
+        if (string.IsNullOrWhiteSpace(devSecret))
+        {
+            await RequestNewCodeAsync();
+            return;
+        }
         var devName = BridgeConfig.GetDeviceName();
         _changeCodeBtn.Enabled = false;
         _changeCodeBtn.Text = "Changing...";
         try
         {
-            using var req = string.IsNullOrEmpty(curCode)
-                ? new HttpRequestMessage(HttpMethod.Post, $"{httpBase}/api/codes/new")
-                {
-                    Content = new StringContent(JsonSerializer.Serialize(new { label = $"windows-{devName}" }), Encoding.UTF8, "application/json")
-                }
-                : new HttpRequestMessage(HttpMethod.Post, $"{httpBase}/api/codes/rotate")
-                {
-                    Content = new StringContent("{}", Encoding.UTF8, "application/json")
-                };
-            if (!string.IsNullOrEmpty(curCode))
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{httpBase}/api/codes/rotate")
             {
-                req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {curCode}");
-                req.Headers.TryAddWithoutValidation("X-Custroll-Device-Id", BridgeConfig.GetDeviceId());
-            }
+                Content = new StringContent("{}", Encoding.UTF8, "application/json")
+            };
+            req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {devSecret}");
+            req.Headers.TryAddWithoutValidation("X-Custroll-Device-Secret", devSecret);
 
             using var resp = await Http.SendAsync(req);
             resp.EnsureSuccessStatusCode();
@@ -699,18 +832,45 @@ public sealed class MainForm : Form
         _trayDisconnectItem.Enabled = running;
 
         var status = BridgeConfig.ConnectionStatus;
-        _statusBadge.Text = status;
-        var trayText = running ? $"Custroll ({status})" : "Custroll — Disconnected";
+        bool controlling = running && BridgeConfig.IsAgentControlling;
+        _statusBadge.Text = controlling ? "Agent Controlling" : status;
+        var trayText = controlling
+            ? "Custroll — AGENT CONTROLLING"
+            : running ? $"Custroll ({status})" : "Custroll — Disconnected";
         _trayIcon.Text = trayText.Length <= 63 ? trayText : trayText[..60] + "...";
-        _statusBadge.ForeColor = status.StartsWith("Connected", StringComparison.OrdinalIgnoreCase)
-            ? Color.FromArgb(74, 222, 128)
-            : status.StartsWith("Connecting", StringComparison.OrdinalIgnoreCase) || status.StartsWith("Reconnecting", StringComparison.OrdinalIgnoreCase)
-                ? Color.FromArgb(250, 204, 21)
-                : Color.FromArgb(148, 163, 184);
+        _statusBadge.ForeColor = controlling
+            ? Color.FromArgb(248, 113, 113)
+            : status.StartsWith("Connected", StringComparison.OrdinalIgnoreCase)
+                ? Color.FromArgb(74, 222, 128)
+                : status.StartsWith("Connecting", StringComparison.OrdinalIgnoreCase) || status.StartsWith("Reconnecting", StringComparison.OrdinalIgnoreCase)
+                    ? Color.FromArgb(250, 204, 21)
+                    : Color.FromArgb(148, 163, 184);
+
+        if (controlling)
+        {
+            var hotkey = BridgeConfig.GetStopHotkey();
+            var detail = string.IsNullOrWhiteSpace(BridgeConfig.ActiveControlSummary)
+                ? "Agent Is Controlling This PC"
+                : $"Agent Controlling: {BridgeConfig.ActiveControlSummary}";
+            _agentActiveBannerBtn.Text = $"{detail} — Stop ({hotkey})";
+            _agentActiveBannerWrap.Visible = true;
+            ShowOrUpdateControlOverlay(BridgeConfig.ActiveControlSummary);
+        }
+        else
+        {
+            _agentActiveBannerWrap.Visible = false;
+            HideControlOverlay();
+        }
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
+        UnregisterGlobalStopHotkey();
+        if (_controlOverlay != null && !_controlOverlay.IsDisposed)
+        {
+            _controlOverlay.Close();
+            _controlOverlay.Dispose();
+        }
         _bgUpdateTimer.Stop();
         _bgUpdateTimer.Dispose();
         CallManager.OnIncomingCallAlert = null;

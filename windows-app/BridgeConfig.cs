@@ -7,19 +7,22 @@ public sealed class BridgeConfigData
 {
     public string ServerUrl { get; set; } = BridgeConfig.DefaultServerUrl;
     public string Token { get; set; } = "";
+    public string DeviceSecret { get; set; } = "";
+    public string PairingSecret { get; set; } = "";
     public string DeviceId { get; set; } = "";
     public string DeviceName { get; set; } = "";
     // Enabled by default for security on first use; user can optionally disable in Settings
     public bool TwoFactorEnabled { get; set; } = true;
     public bool SetupDone { get; set; } = false;
+    public string StopHotkey { get; set; } = "Ctrl+Shift+Escape";
 }
 
 public static class BridgeConfig
 {
     public const string DefaultServerUrl = "";
     public const string GitHubRepo = "sheko404/custroll";
-    public const string AppVersion = "3.9.5";
-    public const long AppVersionCode = 21L;
+    public const string AppVersion = "4.0.0";
+    public const long AppVersionCode = 22L;
 
     private static readonly object FileLock = new();
     private static readonly string ConfigDir = Path.Combine(
@@ -35,6 +38,55 @@ public static class BridgeConfig
 
     public static volatile string ConnectionStatus = "Disconnected";
     public static volatile bool IsBridgeRunning = false;
+    public static volatile bool IsAgentControlling = false;
+    public static volatile string ActiveControlSummary = "";
+
+    public static readonly string[] StopHotkeyPresets =
+    {
+        "Ctrl+Shift+Escape",
+        "Ctrl+Alt+Escape",
+        "Alt+Shift+Escape",
+        "Ctrl+Shift+F12"
+    };
+
+    public static string GetStopHotkey()
+    {
+        lock (FileLock) return string.IsNullOrWhiteSpace(_data.StopHotkey) ? "Ctrl+Shift+Escape" : _data.StopHotkey.Trim();
+    }
+
+    public static void SetStopHotkey(string? hotkey)
+    {
+        lock (FileLock)
+        {
+            _data.StopHotkey = string.IsNullOrWhiteSpace(hotkey) ? "Ctrl+Shift+Escape" : hotkey.Trim();
+            SaveInternal();
+        }
+        NotifyListeners();
+    }
+
+    public static bool TryParseHotkey(string spec, out uint modifiers, out uint vk)
+    {
+        modifiers = NativeWin32.MOD_NOREPEAT;
+        vk = 0;
+        if (string.IsNullOrWhiteSpace(spec)) return false;
+        foreach (var rawPart in spec.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var part = rawPart.ToUpperInvariant();
+            if (part is "CTRL" or "CONTROL") modifiers |= NativeWin32.MOD_CONTROL;
+            else if (part == "SHIFT") modifiers |= NativeWin32.MOD_SHIFT;
+            else if (part == "ALT") modifiers |= NativeWin32.MOD_ALT;
+            else if (part is "ESC" or "ESCAPE") vk = (uint)Keys.Escape;
+            else if (Enum.TryParse<Keys>(rawPart, ignoreCase: true, out var parsed)) vk = (uint)parsed;
+        }
+        return vk != 0 && (modifiers & ~NativeWin32.MOD_NOREPEAT) != 0;
+    }
+
+    public static void SetAgentControlling(bool active, string summary = "")
+    {
+        IsAgentControlling = active;
+        ActiveControlSummary = active ? (summary ?? "") : "";
+        NotifyListeners();
+    }
 
     public static void AddListener(Action listener)
     {
@@ -100,7 +152,10 @@ public static class BridgeConfig
             changed = !string.Equals(prev, normalized, StringComparison.OrdinalIgnoreCase);
             _data.ServerUrl = normalized;
             if (changed)
+            {
                 _data.Token = "";
+                _data.DeviceSecret = "";
+            }
             SaveInternal();
         }
         NotifyListeners();
@@ -121,6 +176,45 @@ public static class BridgeConfig
     public static string GetToken()
     {
         lock (FileLock) return _data.Token?.Trim() ?? "";
+    }
+
+    public static string GetDeviceSecret()
+    {
+        lock (FileLock) return _data.DeviceSecret?.Trim() ?? "";
+    }
+
+    public static void SetDeviceSecret(string? secret)
+    {
+        lock (FileLock)
+        {
+            _data.DeviceSecret = (secret ?? "").Trim();
+            SaveInternal();
+        }
+    }
+
+    public static string GetPairingSecret()
+    {
+        lock (FileLock) return _data.PairingSecret?.Trim() ?? "";
+    }
+
+    public static void SetPairingSecret(string? secret)
+    {
+        lock (FileLock)
+        {
+            _data.PairingSecret = (secret ?? "").Trim();
+            SaveInternal();
+        }
+    }
+
+    public static void SetDeviceId(string? id)
+    {
+        var clean = (id ?? "").Trim();
+        if (string.IsNullOrEmpty(clean)) return;
+        lock (FileLock)
+        {
+            _data.DeviceId = clean;
+            SaveInternal();
+        }
     }
 
     public static string GetDeviceId()

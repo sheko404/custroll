@@ -150,9 +150,10 @@ public sealed class TwoFactorApprovalForm : Form
         {
             "Someone is trying to log in using your Custroll code.",
             "",
+            $"Agent: {req.AgentName}",
+            $"User-Agent: {req.UserAgent}",
             $"IP Address: {req.ClientIp}",
             $"Location: {req.Location}",
-            $"Client / Agent: {req.UserAgent}",
             $"Request: {req.Endpoint}",
             $"Time: {localTime}"
         });

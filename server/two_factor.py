@@ -1,13 +1,17 @@
 """
 Two-Factor Authentication (2FA) manager for Custroll.
-- Per-device & per-code 2FA toggle synced from Android and Windows apps
+- Per-device & per-code 2FA toggle synced exclusively via device credentials
 - Immediate push notification over the persistent WebSocket (/ws/device)
 - Cached, fast GeoIP lookup (with instant private/loopback detection)
+- Request-scoped challenges keyed by (owner_code, device_id, method, path, nonce):
+  one `allow_once` approval releases EXACTLY ONE request (no IP-level dedupe decoy bypass)
+- Dedicated `agent_name` field (from X-Custroll-Agent-Name) alongside `user_agent`
 - 4 approval modes:
-    * allow_once   — approve the pending login request(s) once
-    * allow_always — permanently trust this client IP for this code
+    * allow_once   — approve this exact single request once
+    * allow_always — trust this client IP for a bounded expiry (default 30 days)
     * allow_for    — trust this client IP for a user-chosen duration (minutes/hours/days/weeks)
     * deny         — reject immediately (HTTP 403)
+- Single-rule revocation (`revoke_rule`) as well as clear-all (`clear_rules`)
 - Atomic JSON persistence (two_factor.json)
 """
 from __future__ import annotations
@@ -29,6 +33,10 @@ import httpx
 TWO_FACTOR_FILE = Path(__file__).parent / "two_factor.json"
 DEFAULT_TIMEOUT_SEC = float(os.getenv("TWO_FACTOR_TIMEOUT_SEC", "60"))
 MAX_DURATION_SECONDS = 365 * 86400  # 1 year cap
+DEFAULT_ALLOW_ALWAYS_TTL_SECONDS = min(
+    MAX_DURATION_SECONDS,
+    max(60, int(os.getenv("TWO_FACTOR_ALLOW_ALWAYS_TTL_SECONDS", str(30 * 86400)))),
+)
 
 # Per-async-request active timed 2FA grant (populated when client is allowed for a certain time)
 current_two_factor_grant: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
@@ -73,6 +81,7 @@ def attach_grant_if_timed(payload: dict[str, Any]) -> dict[str, Any]:
     if grant and isinstance(payload, dict) and "two_factor_access" not in payload:
         payload["two_factor_access"] = dict(grant)
     return payload
+
 
 UNIT_MULTIPLIERS: dict[str, int] = {
     "s": 1,
@@ -138,6 +147,29 @@ def clean_user_agent(ua: str) -> str:
     return raw
 
 
+def clean_agent_name(name: str) -> str:
+    raw = "".join(ch for ch in (name or "").strip() if ch.isprintable())
+    if not raw:
+        return "Unidentified Agent"
+    if len(raw) > 80:
+        return raw[:77] + "..."
+    return raw
+
+
+def _split_method_path(endpoint: str, method: str = "", path: str = "") -> tuple[str, str]:
+    m = (method or "").strip().upper()
+    p = (path or "").strip()
+    if m and p:
+        return m, p
+    ep = (endpoint or "").strip()
+    parts = ep.split()
+    if len(parts) >= 2 and parts[0].upper() in ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"):
+        return m or parts[0].upper(), p or parts[1]
+    if len(parts) >= 3 and parts[0].upper() == "MCP":
+        return m or parts[1].upper(), p or parts[2]
+    return m or "REQUEST", p or (ep or "/")
+
+
 @dataclass
 class PendingChallenge:
     challenge_id: str
@@ -151,7 +183,11 @@ class PendingChallenge:
     created_at: float
     timeout_sec: float
     future: asyncio.Future[dict[str, Any]]
-    waiters: int = 1
+    agent_name: str = "Unidentified Agent"
+    method: str = ""
+    path: str = ""
+    nonce: str = field(default_factory=lambda: uuid.uuid4().hex)
+    request_key: tuple[str, str, str, str, str] = field(default=("", "", "", "", ""))
 
     def to_ws_payload(self) -> dict[str, Any]:
         return {
@@ -159,8 +195,12 @@ class PendingChallenge:
             "challenge_id": self.challenge_id,
             "client_ip": self.client_ip,
             "location": self.location,
+            "agent_name": self.agent_name,
             "user_agent": self.user_agent,
             "endpoint": self.endpoint,
+            "method": self.method,
+            "path": self.path,
+            "nonce": self.nonce,
             "platform": self.platform,
             "timestamp": int(self.created_at),
             "timeout_sec": int(self.timeout_sec),
@@ -168,13 +208,18 @@ class PendingChallenge:
 
 
 class TwoFactorManager:
-    def __init__(self, path: Path = TWO_FACTOR_FILE) -> None:
+    def __init__(self, path: Path = TWO_FACTOR_FILE, allow_always_ttl_seconds: int | None = None) -> None:
         self.path = path
+        self.allow_always_ttl_seconds = (
+            DEFAULT_ALLOW_ALWAYS_TTL_SECONDS
+            if allow_always_ttl_seconds is None
+            else max(1, min(MAX_DURATION_SECONDS, int(allow_always_ttl_seconds)))
+        )
         self._enabled_codes: dict[str, bool] = {}
         self._enabled_devices: dict[str, bool] = {}  # "{owner_code}::{device_id}" -> bool
         self._rules: dict[str, dict[str, dict[str, Any]]] = {}  # owner_code -> client_ip -> rule
         self._challenges: dict[str, PendingChallenge] = {}
-        self._active_by_key: dict[tuple[str, str, str], PendingChallenge] = {}
+        self._challenges_by_request_key: dict[tuple[str, str, str, str, str], PendingChallenge] = {}
         self._geo_cache: dict[str, tuple[float, str]] = {}
         self._load()
 
@@ -195,11 +240,23 @@ class TwoFactorManager:
                 }
                 rules = data.get("rules", {})
                 if isinstance(rules, dict):
-                    self._rules = {
-                        str(code): dict(ip_map)
-                        for code, ip_map in rules.items()
-                        if isinstance(ip_map, dict)
-                    }
+                    now = time.time()
+                    for code, ip_map in rules.items():
+                        if not isinstance(ip_map, dict):
+                            continue
+                        cleaned_map: dict[str, dict[str, Any]] = {}
+                        for ip, rule in ip_map.items():
+                            if not isinstance(rule, dict):
+                                continue
+                            r = dict(rule)
+                            r.setdefault("rule_id", uuid.uuid4().hex[:12])
+                            r.setdefault("client_ip", str(ip))
+                            # Enforce bounded expiry on any legacy allow_always rule without expires_at
+                            if r.get("expires_at") is None:
+                                created = float(r.get("created_at") or now)
+                                r["expires_at"] = created + self.allow_always_ttl_seconds
+                            cleaned_map[str(ip)] = r
+                        self._rules[str(code)] = cleaned_map
         except Exception:
             self._enabled_codes = {}
             self._enabled_devices = {}
@@ -213,6 +270,10 @@ class TwoFactorManager:
         }
         tmp = self.path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
         os.replace(tmp, self.path)
 
     def _prune_expired_rules(self, owner_code: str) -> bool:
@@ -223,9 +284,7 @@ class TwoFactorManager:
         expired = [
             ip
             for ip, rule in ip_map.items()
-            if rule.get("mode") == "timed"
-            and rule.get("expires_at") is not None
-            and float(rule["expires_at"]) <= now
+            if rule.get("expires_at") is not None and float(rule["expires_at"]) <= now
         ]
         if not expired:
             return False
@@ -266,20 +325,33 @@ class TwoFactorManager:
         rule = self._rules.get(owner_code, {}).get(client_ip)
         if not rule:
             return None
-        if rule.get("mode") == "always":
+        exp = rule.get("expires_at")
+        if exp is not None and float(exp) <= time.time():
+            self._prune_expired_rules(owner_code)
+            return None
+        if rule.get("mode") in ("always", "timed"):
             return rule
-        if rule.get("mode") == "timed":
-            exp = rule.get("expires_at")
-            if exp is not None and float(exp) > time.time():
-                return rule
         return None
 
-    def add_allow_always(self, owner_code: str, client_ip: str, location: str = "") -> dict[str, Any]:
+    def add_allow_always(
+        self,
+        owner_code: str,
+        client_ip: str,
+        location: str = "",
+        agent_name: str = "",
+        ttl_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        now = time.time()
+        ttl = self.allow_always_ttl_seconds if ttl_seconds is None else max(1, min(MAX_DURATION_SECONDS, int(ttl_seconds)))
         rule = {
+            "rule_id": uuid.uuid4().hex[:12],
+            "client_ip": client_ip,
             "mode": "always",
-            "expires_at": None,
-            "created_at": int(time.time()),
+            "expires_at": now + ttl,
+            "duration_seconds": ttl,
+            "created_at": int(now),
             "location": location,
+            "agent_name": clean_agent_name(agent_name) if agent_name else "",
         }
         self._rules.setdefault(owner_code, {})[client_ip] = rule
         self._save()
@@ -293,9 +365,12 @@ class TwoFactorManager:
         duration_value: int | None = None,
         duration_unit: str = "",
         location: str = "",
+        agent_name: str = "",
     ) -> dict[str, Any]:
         now = time.time()
         rule = {
+            "rule_id": uuid.uuid4().hex[:12],
+            "client_ip": client_ip,
             "mode": "timed",
             "expires_at": now + duration_seconds,
             "duration_seconds": duration_seconds,
@@ -303,10 +378,36 @@ class TwoFactorManager:
             "duration_unit": duration_unit,
             "created_at": int(now),
             "location": location,
+            "agent_name": clean_agent_name(agent_name) if agent_name else "",
         }
         self._rules.setdefault(owner_code, {})[client_ip] = rule
         self._save()
         return rule
+
+    def revoke_rule(self, owner_code: str, rule_key: str) -> bool:
+        """Revoke a single approval rule by its rule_id or client_ip."""
+        self._prune_expired_rules(owner_code)
+        ip_map = self._rules.get(owner_code)
+        if not ip_map:
+            return False
+        target = (rule_key or "").strip()
+        if not target:
+            return False
+        removed = False
+        if target in ip_map:
+            ip_map.pop(target, None)
+            removed = True
+        else:
+            for ip, rule in list(ip_map.items()):
+                if str(rule.get("rule_id", "")) == target:
+                    ip_map.pop(ip, None)
+                    removed = True
+                    break
+        if removed:
+            if not ip_map:
+                self._rules.pop(owner_code, None)
+            self._save()
+        return removed
 
     def clear_rules(self, owner_code: str) -> int:
         old = self._rules.pop(owner_code, {})
@@ -330,7 +431,7 @@ class TwoFactorManager:
         self._rules.pop(old_code, None)
         self._save()
         # Fail any in-flight challenges on the revoked code
-        for ch_id, ch in list(self._challenges.items()):
+        for _, ch in list(self._challenges.items()):
             if ch.owner_code == old_code:
                 self._remove_challenge(ch)
                 if not ch.future.done():
@@ -345,9 +446,8 @@ class TwoFactorManager:
 
     def _remove_challenge(self, ch: PendingChallenge) -> None:
         self._challenges.pop(ch.challenge_id, None)
-        key = (ch.owner_code, ch.device_id, ch.client_ip)
-        if self._active_by_key.get(key) is ch:
-            self._active_by_key.pop(key, None)
+        if ch.request_key and self._challenges_by_request_key.get(ch.request_key) is ch:
+            self._challenges_by_request_key.pop(ch.request_key, None)
 
     async def resolve_ip_location(self, client_ip: str) -> str:
         ip_str = (client_ip or "").strip()
@@ -427,7 +527,7 @@ class TwoFactorManager:
                 return {"ok": False, "error": str(exc)}
 
         if norm == "allow_always":
-            self.add_allow_always(owner_code, ch.client_ip, location=ch.location)
+            self.add_allow_always(owner_code, ch.client_ip, location=ch.location, agent_name=ch.agent_name)
         elif norm == "allow_for" and duration_seconds is not None:
             self.add_allow_for(
                 owner_code,
@@ -436,6 +536,7 @@ class TwoFactorManager:
                 duration_value=int(duration_value),
                 duration_unit=(duration_unit or "").strip().lower(),
                 location=ch.location,
+                agent_name=ch.agent_name,
             )
 
         self._remove_challenge(ch)
@@ -458,13 +559,14 @@ class TwoFactorManager:
         endpoint: str,
         device_id: str | None = None,
         timeout_sec: float | None = None,
+        agent_name: str = "",
+        method: str = "",
+        path: str = "",
     ) -> dict[str, Any]:
         """
         Verify whether a request from `client_ip` using `owner_code` is allowed.
-        - If 2FA is disabled for the target device/code -> allowed immediately.
-        - If `client_ip` has an active allow_always or unexpired allow_for rule -> allowed immediately.
-        - Otherwise sends an immediate `two_factor_request` over WebSocket to the target device
-          (Windows or Android) and awaits user decision.
+        - Challenges are keyed strictly by (owner_code, device_id, method, path, nonce)
+          so one `allow_once` approval releases EXACTLY ONE request.
         """
         session = None
         try:
@@ -497,44 +599,44 @@ class TwoFactorManager:
             )
 
         effective_timeout = float(timeout_sec if timeout_sec is not None else DEFAULT_TIMEOUT_SEC)
-        dedupe_key = (owner_code, session.device_id, client_ip)
-        ch = self._active_by_key.get(dedupe_key)
-        created_new = False
+        req_method, req_path = _split_method_path(endpoint, method=method, path=path)
+        nonce = uuid.uuid4().hex
+        req_key = (owner_code, session.device_id, req_method, req_path, nonce)
 
-        if ch is None or ch.future.done():
-            location = await self.resolve_ip_location(client_ip)
-            loop = asyncio.get_running_loop()
-            ch = PendingChallenge(
-                challenge_id=uuid.uuid4().hex,
-                owner_code=owner_code,
-                device_id=session.device_id,
-                platform=getattr(session, "platform", "unknown"),
-                client_ip=client_ip,
-                location=location,
-                user_agent=clean_user_agent(user_agent),
-                endpoint=endpoint,
-                created_at=time.time(),
-                timeout_sec=effective_timeout,
-                future=loop.create_future(),
-            )
-            self._challenges[ch.challenge_id] = ch
-            self._active_by_key[dedupe_key] = ch
-            created_new = True
-        else:
-            ch.waiters += 1
+        location = await self.resolve_ip_location(client_ip)
+        loop = asyncio.get_running_loop()
+        ch = PendingChallenge(
+            challenge_id=uuid.uuid4().hex,
+            owner_code=owner_code,
+            device_id=session.device_id,
+            platform=getattr(session, "platform", "unknown"),
+            client_ip=client_ip,
+            location=location,
+            agent_name=clean_agent_name(agent_name),
+            user_agent=clean_user_agent(user_agent),
+            endpoint=endpoint,
+            method=req_method,
+            path=req_path,
+            nonce=nonce,
+            request_key=req_key,
+            created_at=time.time(),
+            timeout_sec=effective_timeout,
+            future=loop.create_future(),
+        )
+        self._challenges[ch.challenge_id] = ch
+        self._challenges_by_request_key[req_key] = ch
 
-        if created_new:
-            try:
-                await session.websocket.send_json(ch.to_ws_payload())
-            except Exception as exc:
-                self._remove_challenge(ch)
-                if not ch.future.done():
-                    ch.future.set_result({"decision": "device_disconnected"})
-                raise TwoFactorError(
-                    "2fa_delivery_failed",
-                    f"Failed to deliver Two-Factor Authentication notification to your device: {exc}",
-                    status_code=403,
-                ) from exc
+        try:
+            await session.websocket.send_json(ch.to_ws_payload())
+        except Exception as exc:
+            self._remove_challenge(ch)
+            if not ch.future.done():
+                ch.future.set_result({"decision": "device_disconnected"})
+            raise TwoFactorError(
+                "2fa_delivery_failed",
+                f"Failed to deliver Two-Factor Authentication notification to your device: {exc}",
+                status_code=403,
+            ) from exc
 
         try:
             decision_data = await asyncio.wait_for(asyncio.shield(ch.future), timeout=effective_timeout)

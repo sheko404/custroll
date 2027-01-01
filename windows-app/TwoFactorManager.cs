@@ -12,7 +12,11 @@ public sealed record TwoFactorRequest(
     string Endpoint,
     long TimestampSec,
     int TimeoutSec,
-    DateTime ReceivedAtUtc)
+    DateTime ReceivedAtUtc,
+    string AgentName = "Unidentified Agent",
+    string Method = "",
+    string Path = "",
+    string Nonce = "")
 {
     public int RemainingSeconds(DateTime? nowUtc = null)
     {
@@ -52,9 +56,21 @@ public sealed record TwoFactorRequest(
             Endpoint: Str("endpoint", "Login"),
             TimestampSec: ts,
             TimeoutSec: timeoutSec,
-            ReceivedAtUtc: DateTime.UtcNow);
+            ReceivedAtUtc: DateTime.UtcNow,
+            AgentName: Str("agent_name", "Unidentified Agent"),
+            Method: Str("method", ""),
+            Path: Str("path", ""),
+            Nonce: Str("nonce", ""));
     }
 }
+
+public sealed record TwoFactorRuleInfo(
+    string RuleId,
+    string ClientIp,
+    string Mode,
+    string Location,
+    string AgentName,
+    long ExpiresAtSec);
 
 public readonly record struct DurationValidationResult(bool Valid, int Value, string UnitKey, string Error);
 
@@ -169,9 +185,9 @@ public static class TwoFactorManager
             await wsClient.SendTwoFactorSettingAsync(enabled);
         }
 
-        var token = BridgeConfig.GetToken();
+        var devSecret = BridgeConfig.GetDeviceSecret();
         var httpBase = BridgeConfig.GetHttpBaseUrl();
-        if (string.IsNullOrWhiteSpace(token) || string.IsNullOrWhiteSpace(httpBase)) return true;
+        if (string.IsNullOrWhiteSpace(devSecret) || string.IsNullOrWhiteSpace(httpBase)) return true;
 
         try
         {
@@ -184,7 +200,8 @@ public static class TwoFactorManager
             {
                 Content = new StringContent(payload, Encoding.UTF8, "application/json")
             };
-            req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
+            req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {devSecret}");
+            req.Headers.TryAddWithoutValidation("X-Custroll-Device-Secret", devSecret);
             using var resp = await Http.SendAsync(req);
             return resp.IsSuccessStatusCode;
         }
@@ -197,15 +214,16 @@ public static class TwoFactorManager
 
     public static async Task<(bool Ok, bool Enabled, int RulesCount)> GetSettingsInfoAsync()
     {
-        var token = BridgeConfig.GetToken();
+        var devSecret = BridgeConfig.GetDeviceSecret();
         var httpBase = BridgeConfig.GetHttpBaseUrl();
-        if (string.IsNullOrWhiteSpace(token) || string.IsNullOrWhiteSpace(httpBase)) return (false, BridgeConfig.GetTwoFactorEnabled(), 0);
+        if (string.IsNullOrWhiteSpace(devSecret) || string.IsNullOrWhiteSpace(httpBase)) return (false, BridgeConfig.GetTwoFactorEnabled(), 0);
 
         try
         {
             var devId = Uri.EscapeDataString(BridgeConfig.GetDeviceId());
             using var req = new HttpRequestMessage(HttpMethod.Get, $"{httpBase}/api/2fa/settings?device_id={devId}");
-            req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
+            req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {devSecret}");
+            req.Headers.TryAddWithoutValidation("X-Custroll-Device-Secret", devSecret);
             using var resp = await Http.SendAsync(req);
             if (!resp.IsSuccessStatusCode) return (false, BridgeConfig.GetTwoFactorEnabled(), 0);
             var body = await resp.Content.ReadAsStringAsync();
@@ -220,11 +238,72 @@ public static class TwoFactorManager
         }
     }
 
+    public static async Task<(bool Ok, List<TwoFactorRuleInfo> Rules)> GetRulesAsync()
+    {
+        var devSecret = BridgeConfig.GetDeviceSecret();
+        var httpBase = BridgeConfig.GetHttpBaseUrl();
+        if (string.IsNullOrWhiteSpace(devSecret) || string.IsNullOrWhiteSpace(httpBase))
+            return (false, new List<TwoFactorRuleInfo>());
+
+        try
+        {
+            var devId = Uri.EscapeDataString(BridgeConfig.GetDeviceId());
+            using var req = new HttpRequestMessage(HttpMethod.Get, $"{httpBase}/api/2fa/settings?device_id={devId}");
+            req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {devSecret}");
+            req.Headers.TryAddWithoutValidation("X-Custroll-Device-Secret", devSecret);
+            using var resp = await Http.SendAsync(req);
+            if (!resp.IsSuccessStatusCode) return (false, new List<TwoFactorRuleInfo>());
+            var body = await resp.Content.ReadAsStringAsync();
+            using var doc = JsonDocument.Parse(body);
+            var list = new List<TwoFactorRuleInfo>();
+            if (doc.RootElement.TryGetProperty("rules", out var rulesEl) && rulesEl.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in rulesEl.EnumerateObject())
+                {
+                    var r = prop.Value;
+                    string rid = r.TryGetProperty("rule_id", out var ridEl) ? (ridEl.GetString() ?? prop.Name) : prop.Name;
+                    string ip = r.TryGetProperty("client_ip", out var ipEl) ? (ipEl.GetString() ?? prop.Name) : prop.Name;
+                    string mode = r.TryGetProperty("mode", out var mEl) ? (mEl.GetString() ?? "always") : "always";
+                    string loc = r.TryGetProperty("location", out var lEl) ? (lEl.GetString() ?? "") : "";
+                    string ag = r.TryGetProperty("agent_name", out var aEl) ? (aEl.GetString() ?? "") : "";
+                    long exp = r.TryGetProperty("expires_at", out var eEl) && eEl.TryGetDouble(out var d) ? (long)d : 0L;
+                    list.Add(new TwoFactorRuleInfo(rid, ip, mode, loc, ag, exp));
+                }
+            }
+            return (true, list);
+        }
+        catch
+        {
+            return (false, new List<TwoFactorRuleInfo>());
+        }
+    }
+
+    public static async Task<bool> RevokeRuleAsync(string ruleKey)
+    {
+        var devSecret = BridgeConfig.GetDeviceSecret();
+        var httpBase = BridgeConfig.GetHttpBaseUrl();
+        if (string.IsNullOrWhiteSpace(devSecret) || string.IsNullOrWhiteSpace(httpBase) || string.IsNullOrWhiteSpace(ruleKey))
+            return false;
+
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Delete, $"{httpBase}/api/2fa/rules/{Uri.EscapeDataString(ruleKey)}");
+            req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {devSecret}");
+            req.Headers.TryAddWithoutValidation("X-Custroll-Device-Secret", devSecret);
+            using var resp = await Http.SendAsync(req);
+            return resp.IsSuccessStatusCode;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public static async Task<(bool Ok, int Cleared)> ClearSavedApprovalsAsync()
     {
-        var token = BridgeConfig.GetToken();
+        var devSecret = BridgeConfig.GetDeviceSecret();
         var httpBase = BridgeConfig.GetHttpBaseUrl();
-        if (string.IsNullOrWhiteSpace(token) || string.IsNullOrWhiteSpace(httpBase)) return (false, 0);
+        if (string.IsNullOrWhiteSpace(devSecret) || string.IsNullOrWhiteSpace(httpBase)) return (false, 0);
 
         try
         {
@@ -232,7 +311,8 @@ public static class TwoFactorManager
             {
                 Content = new StringContent("{}", Encoding.UTF8, "application/json")
             };
-            req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
+            req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {devSecret}");
+            req.Headers.TryAddWithoutValidation("X-Custroll-Device-Secret", devSecret);
             using var resp = await Http.SendAsync(req);
             if (!resp.IsSuccessStatusCode) return (false, 0);
             var body = await resp.Content.ReadAsStringAsync();
@@ -252,9 +332,9 @@ public static class TwoFactorManager
         int? durationValue,
         string durationUnit)
     {
-        var token = BridgeConfig.GetToken();
+        var devSecret = BridgeConfig.GetDeviceSecret();
         var httpBase = BridgeConfig.GetHttpBaseUrl();
-        if (string.IsNullOrWhiteSpace(token) || string.IsNullOrWhiteSpace(httpBase)) return false;
+        if (string.IsNullOrWhiteSpace(devSecret) || string.IsNullOrWhiteSpace(httpBase)) return false;
 
         try
         {
@@ -269,7 +349,8 @@ public static class TwoFactorManager
             {
                 Content = new StringContent(payload, Encoding.UTF8, "application/json")
             };
-            req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
+            req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {devSecret}");
+            req.Headers.TryAddWithoutValidation("X-Custroll-Device-Secret", devSecret);
             using var resp = await Http.SendAsync(req);
             return resp.IsSuccessStatusCode;
         }

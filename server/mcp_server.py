@@ -637,7 +637,7 @@ async def send_file_to_phone(
     content = base64.b64decode(content_base64)
     cached = file_cache.put(owner_code=owner, filename=filename, content=content, mime_type=mime_type)
     base = os.getenv("PUBLIC_BASE_URL", "http://localhost:8765").rstrip("/")
-    fetch_url = f"{base}/api/files/fetch/{cached.file_id}?code={owner}"
+    fetch_url = f"{base}/api/files/fetch/{cached.file_id}"
     try:
         res = await hub.send_command(
             owner,
@@ -813,7 +813,7 @@ async def pull_file_from_phone(
     owner = _owner()
     transfer_id = file_cache.reserve_pull(owner)
     base = os.getenv("PUBLIC_BASE_URL", "http://localhost:8765").rstrip("/")
-    push_url = f"{base}/api/files/push/{transfer_id}?code={owner}"
+    push_url = f"{base}/api/files/push/{transfer_id}"
     try:
         res = await hub.send_command(
             owner,
@@ -909,7 +909,7 @@ async def call_user(
         if audio_bytes:
             cached = file_cache.put(owner_code=owner, filename=f"call_{call_id}.mp3", content=audio_bytes, mime_type=audio_mime_type)
             cached_id = cached.file_id
-            cmd_params["audio_fetch_url"] = f"{base}/api/files/fetch/{cached.file_id}?code={owner}"
+            cmd_params["audio_fetch_url"] = f"{base}/api/files/fetch/{cached.file_id}"
         elif audio_url.strip():
             cmd_params["audio_url"] = audio_url.strip()
         timeout = (float(ring_timeout_s) + 130.0) if wait_for_answer else 25.0

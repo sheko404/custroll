@@ -977,6 +977,10 @@ class BridgeAccessibilityService : AccessibilityService() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return errorJson("unsupported", "Native screenshot requires Android 11 (API 30) or higher.")
         }
+        val fgPkg = AccessibilityTreeParser.getForegroundPackage(windows, rootInActiveWindow)
+        if (AccessibilityTreeParser.isSensitiveForeground(fgPkg)) {
+            return errorJson("blocked", "Screenshots are paused while a password manager or credential prompt ($fgPkg) is in front.")
+        }
         val quality = params.optInt("quality", 75).coerceIn(10, 100)
         val maxWidth = params.optInt("max_width", 1080).coerceIn(160, 2160)
         val scale = params.optDouble("scale", 0.0)
@@ -2556,7 +2560,13 @@ class BridgeAccessibilityService : AccessibilityService() {
             .readTimeout(45, TimeUnit.SECONDS)
             .build()
 
-        val req = Request.Builder().url(fetchUrl).get().build()
+        val devSecret = BridgeConfig.getDeviceSecret(this)
+        val reqBuilder = Request.Builder().url(fetchUrl).get()
+        if (devSecret.isNotBlank()) {
+            reqBuilder.header("Authorization", "Bearer $devSecret")
+            reqBuilder.header("X-Custroll-Device-Secret", devSecret)
+        }
+        val req = reqBuilder.build()
         client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
                 return errorJson("download_failed", "Failed to fetch cached file: HTTP ${resp.code}")
@@ -3064,12 +3074,17 @@ class BridgeAccessibilityService : AccessibilityService() {
             .readTimeout(30, TimeUnit.SECONDS)
             .build()
         val body = bytes.toRequestBody(foundMime.toMediaType())
-        val req = Request.Builder()
+        val devSecret = BridgeConfig.getDeviceSecret(this)
+        val reqBuilder = Request.Builder()
             .url(pushUrl)
             .header("X-Filename", fileName)
             .header("X-Mime-Type", foundMime)
             .post(body)
-            .build()
+        if (devSecret.isNotBlank()) {
+            reqBuilder.header("Authorization", "Bearer $devSecret")
+            reqBuilder.header("X-Custroll-Device-Secret", devSecret)
+        }
+        val req = reqBuilder.build()
 
         client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
@@ -3194,7 +3209,14 @@ class BridgeAccessibilityService : AccessibilityService() {
                     .connectTimeout(15, TimeUnit.SECONDS)
                     .readTimeout(45, TimeUnit.SECONDS)
                     .build()
-                val req = Request.Builder().url(audioFetchUrl).get().build()
+                val devSecret = BridgeConfig.getDeviceSecret(this)
+                val httpBase = BridgeConfig.getHttpBaseUrl(this)
+                val reqBuilder = Request.Builder().url(audioFetchUrl).get()
+                if (devSecret.isNotBlank() && httpBase.isNotBlank() && audioFetchUrl.startsWith(httpBase, ignoreCase = true)) {
+                    reqBuilder.header("Authorization", "Bearer $devSecret")
+                    reqBuilder.header("X-Custroll-Device-Secret", devSecret)
+                }
+                val req = reqBuilder.build()
                 client.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) {
                         if (message.isEmpty()) {

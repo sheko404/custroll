@@ -109,6 +109,62 @@ class ServerUnitTests(unittest.TestCase):
             self.assertTrue(store.revoke(c))
             self.assertIsNone(store.is_valid(c))
 
+    def test_credential_separation_device_secret_vs_agent_code(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "codes.json"
+            store = auth.CodeStore(path=p)
+            paired = store.pair_device(label="pixel", device_id="and-1")
+            agent_code = paired["code"]
+            dev_secret = paired["device_secret"]
+
+            # Agent code is valid as agent code, NEVER as device credential
+            self.assertEqual(store.is_valid(agent_code), agent_code)
+            self.assertIsNone(store.verify_device_secret(agent_code))
+
+            # Device secret is valid as device credential, NEVER as agent code
+            verified = store.verify_device_secret(dev_secret)
+            self.assertIsNotNone(verified)
+            assert verified is not None
+            self.assertEqual(verified["owner_code"], agent_code)
+            self.assertEqual(verified["device_id"], "and-1")
+            self.assertIsNone(store.is_valid(dev_secret))
+
+            # Device secret is stored hashed on disk (not plaintext)
+            raw_disk = p.read_text(encoding="utf-8")
+            self.assertNotIn(dev_secret, raw_disk)
+
+            # Rotating code keeps device credential working and binds it to the new agent code
+            old_c, new_c = store.mint_code_for_device("and-1")
+            self.assertEqual(old_c, agent_code)
+            self.assertNotEqual(old_c, new_c)
+            self.assertIsNone(store.is_valid(old_c))
+            self.assertEqual(store.is_valid(new_c), new_c)
+            self.assertEqual(store.verify_device_secret(dev_secret)["owner_code"], new_c)
+
+            # Alphabet math (31 chars -> 852,891,037,441)
+            self.assertEqual(len(auth.ALPHABET), 31)
+            self.assertEqual(len(auth.ALPHABET) ** auth.CODE_LENGTH, 852_891_037_441)
+
+            # Short-lived single-use WS ticket: valid once, replay rejected
+            tinfo = store.issue_ws_ticket("and-1", ttl_seconds=30)
+            ticket = tinfo["ticket"]
+            self.assertTrue(ticket.startswith("cwt_"))
+            consumed = store.consume_ws_ticket(ticket)
+            self.assertIsNotNone(consumed)
+            assert consumed is not None
+            self.assertEqual(consumed["device_id"], "and-1")
+            self.assertEqual(consumed["owner_code"], new_c)
+            self.assertIsNone(store.consume_ws_ticket(ticket), "WS ticket must be single-use")
+
+            # Per-code lockout after N failures
+            target_code = "LOCKTEST"
+            auth.clear_code_failures(target_code)
+            self.assertEqual(auth.get_code_lockout_remaining(target_code), 0.0)
+            for _ in range(3):
+                auth.record_code_failure(target_code, max_fails=3, lockout_seconds=60)
+            self.assertGreater(auth.get_code_lockout_remaining(target_code), 0.0)
+            auth.clear_code_failures(target_code)
+
     def test_file_relay_cache_owner_isolation_and_auto_delete(self):
         cache = fc.FileRelayCache()
         item = cache.put("AAAAAAAA", "../evil name?.apk", b"APKBYTES", "application/vnd.android.package-archive")
@@ -366,6 +422,44 @@ class ServerUnitTests(unittest.TestCase):
                     with self.assertRaises(tf.TwoFactorError) as ctx_off:
                         await mgr.verify_access(FakeHub(None), "AAAA2222", "10.0.0.9", "Agent/1.0", "GET /api/screen")
                     self.assertEqual(ctx_off.exception.code, "2fa_device_offline")
+
+                    # 7. Request-scoped challenges: two concurrent requests from same IP get TWO distinct challenges;
+                    #    approving one with allow_once releases ONLY that request, never the second!
+                    sess.websocket.sent.clear()
+                    t_decoy = asyncio.create_task(
+                        mgr.verify_access(fhub, "AAAA2222", "10.0.0.55", "curl/8.0", "GET /api/about", agent_name="Claude Code")
+                    )
+                    t_real = asyncio.create_task(
+                        mgr.verify_access(fhub, "AAAA2222", "10.0.0.55", "curl/8.0", "POST /api/type", agent_name="Claude Code")
+                    )
+                    await asyncio.sleep(0.05)
+                    self.assertEqual(len(sess.websocket.sent), 2, "Concurrent requests MUST produce separate challenges")
+                    ch_decoy = sess.websocket.sent[0]
+                    ch_real = sess.websocket.sent[1]
+                    self.assertNotEqual(ch_decoy["challenge_id"], ch_real["challenge_id"])
+                    self.assertNotEqual(ch_decoy["nonce"], ch_real["nonce"])
+                    self.assertEqual(ch_decoy["agent_name"], "Claude Code")
+                    # Approve ONLY the decoy -> decoy finishes, real stays blocked until explicitly denied
+                    mgr.resolve_challenge("AAAA2222", ch_decoy["challenge_id"], "allow_once")
+                    res_decoy = await t_decoy
+                    self.assertTrue(res_decoy["allowed"])
+                    await asyncio.sleep(0.05)
+                    self.assertFalse(t_real.done(), "Approving decoy request MUST NOT release parked second request!")
+                    mgr.resolve_challenge("AAAA2222", ch_real["challenge_id"], "deny")
+                    with self.assertRaises(tf.TwoFactorError) as ctx_real:
+                        await t_real
+                    self.assertEqual(ctx_real.exception.code, "2fa_denied")
+
+                    # 8. Allow Always has bounded expiry + single-rule revocation leaves other rules intact
+                    r_a = mgr.add_allow_always("AAAA2222", "198.51.100.1", agent_name="AgentA", ttl_seconds=60)
+                    r_b = mgr.add_allow_always("AAAA2222", "198.51.100.2", agent_name="AgentB", ttl_seconds=60)
+                    self.assertIsNotNone(r_a["expires_at"])
+                    self.assertTrue(mgr.revoke_rule("AAAA2222", r_a["rule_id"]))
+                    self.assertIsNone(mgr.get_active_rule("AAAA2222", "198.51.100.1"))
+                    self.assertIsNotNone(mgr.get_active_rule("AAAA2222", "198.51.100.2"))
+                    # Force allow_always expiry
+                    mgr._rules["AAAA2222"]["198.51.100.2"]["expires_at"] = 1.0
+                    self.assertIsNone(mgr.get_active_rule("AAAA2222", "198.51.100.2"))
             finally:
                 if old_env is None:
                     os.environ.pop("TWO_FACTOR_GEOIP_ENABLED", None)
@@ -373,6 +467,31 @@ class ServerUnitTests(unittest.TestCase):
                     os.environ["TWO_FACTOR_GEOIP_ENABLED"] = old_env
 
         asyncio.run(run_scenarios())
+
+    def test_audit_log_append_only_and_owner_isolation(self):
+        import audit_log as al
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "audit.jsonl"
+            log = al.AuditLog(path=p)
+            log.append("CODEAAAA", "win-1", "198.51.100.1", "GET /api/screen", "allow_once", agent_name="AgentA", status_code=200)
+            log.append("CODEBBBB", "and-1", "198.51.100.2", "POST /api/click", "2fa_denied", agent_name="AgentB", status_code=403)
+            log.append("CODEAAAA", "win-1", "198.51.100.1", "POST /api/type", "rule_timed", agent_name="AgentA", status_code=200)
+
+            a_entries = log.read_recent("CODEAAAA", limit=10)
+            self.assertEqual(len(a_entries), 2)
+            self.assertEqual(a_entries[0]["endpoint"], "POST /api/type")
+            self.assertEqual(a_entries[0]["two_factor_decision"], "rule_timed")
+            self.assertEqual(a_entries[1]["endpoint"], "GET /api/screen")
+
+            b_entries = log.read_recent("CODEBBBB", limit=10)
+            self.assertEqual(len(b_entries), 1)
+            self.assertEqual(b_entries[0]["two_factor_decision"], "2fa_denied")
+
+            # Raw agent code is never written in plaintext to audit.jsonl (hashed owner_hash)
+            disk_txt = p.read_text(encoding="utf-8")
+            self.assertNotIn("CODEAAAA", disk_txt)
+            self.assertNotIn("CODEBBBB", disk_txt)
 
     def test_self_updater_up_to_date_update_rollback_and_client_notify(self):
         import asyncio
@@ -432,12 +551,37 @@ class ServerUnitTests(unittest.TestCase):
                 await test_hub.register("AAAA1111", "dev-1", "Pixel", ws)
 
                 restarts = {"count": 0}
+
+                # 0. Verify safe defaults: OFF by default & require_signed_tag=True by default
+                default_updater = su.ServerAutoUpdater(server_dir=clone_dir / "server")
+                self.assertFalse(default_updater.enabled, "Auto-update MUST be opt-in (off by default)")
+                self.assertTrue(default_updater.require_signed_tag, "Auto-update MUST require signed tags by default")
+
+                # 0b. With require_signed_tag=True, an unsigned tag MUST be rejected!
+                git(seed_dir, "tag", "v9.9.9")
+                git(seed_dir, "push", "origin", "v9.9.9")
+                signed_updater = su.ServerAutoUpdater(
+                    server_dir=clone_dir / "server",
+                    enabled=True,
+                    require_signed_tag=True,
+                    tag_pattern="v*",
+                    install_deps=False,
+                    on_notify_clients=test_hub.notify_all_restarting,
+                    on_trigger_restart=lambda: restarts.__setitem__("count", restarts["count"] + 1),
+                )
+                r_unsig = await signed_updater.check_and_update(trigger_restart=True)
+                self.assertFalse(r_unsig["ok"])
+                self.assertFalse(r_unsig["updated"])
+                self.assertEqual(r_unsig["status"], "unsigned_tag_rejected")
+                self.assertEqual(restarts["count"], 0)
+
                 updater = su.ServerAutoUpdater(
                     server_dir=clone_dir / "server",
                     enabled=True,
                     interval_seconds=60,
                     remote="origin",
                     branch="main",
+                    require_signed_tag=False,
                     install_deps=False,
                     reconnect_delay_ms=1500,
                     on_notify_clients=test_hub.notify_all_restarting,

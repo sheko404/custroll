@@ -203,7 +203,7 @@ class TwoFactorApprovalActivity : AppCompatActivity() {
         currentRequest = req
         detailIp.text = req.clientIp
         detailLocation.text = req.location
-        detailClient.text = req.userAgent
+        detailClient.text = "${req.agentName} (${req.userAgent})"
         detailEndpoint.text = req.endpoint
         val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
         detailTime.text = fmt.format(Date(req.timestampSec * 1000L))

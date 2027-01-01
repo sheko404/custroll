@@ -11,8 +11,8 @@ android {
         applicationId = "com.aibridge.android"
         minSdk = 30
         targetSdk = 34
-        versionCode = 16
-        versionName = "3.8.3"
+        versionCode = 17
+        versionName = "4.0.0"
         resourceConfigurations += listOf("en", "ar")
         val ghRepo = (project.findProperty("custrollGithubRepo") as String? ?: "sheko404/custroll").trim()
         val defaultServer = (project.findProperty("custrollServerUrl") as String? ?: "").trim()

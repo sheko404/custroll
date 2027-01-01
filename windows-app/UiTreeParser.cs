@@ -81,8 +81,8 @@ public sealed record IndexedNode(
             ["package"] = PackageName,
             ["layer"] = Layer,
             ["role"] = Role,
-            ["text"] = Text,
-            ["text_length"] = TextLength,
+            ["text"] = IsPassword ? UiTreeParser.PasswordPlaceholder : Text,
+            ["text_length"] = IsPassword ? 0 : TextLength,
             ["desc"] = Desc,
             ["bounds"] = new JsonArray(Left, Top, Right, Bottom),
             ["cx"] = Cx,
@@ -93,6 +93,7 @@ public sealed record IndexedNode(
             ["checked"] = Checked,
             ["focused"] = Focused
         };
+        if (IsPassword) o["is_password"] = true;
         if (!string.IsNullOrEmpty(Hint)) o["hint"] = Hint;
         if (!string.IsNullOrEmpty(ViewId)) o["view_id"] = ViewId;
         if (!string.IsNullOrEmpty(Source)) o["a11y_source"] = Source;
@@ -119,7 +120,9 @@ public sealed record ScreenSnapshot(
     Dictionary<string, string> WindowHashes,
     string AccessibilityEngine = "nvda_hybrid_uia3_msaa",
     string AccessibilityCoverage = "full",
-    string FallbackRecommended = ""
+    string FallbackRecommended = "",
+    bool SensitivePaused = false,
+    string SensitiveReason = ""
 );
 
 /// <summary>
@@ -128,6 +131,31 @@ public sealed record ScreenSnapshot(
 /// </summary>
 public static class UiTreeParser
 {
+    public const string PasswordPlaceholder = "[PASSWORD_REDACTED]";
+
+    private static readonly string[] SensitiveProcessSubstrings =
+    {
+        "1password", "bitwarden", "keepass", "dashlane", "lastpass",
+        "enpass", "nordpass", "protonpass", "keeperpasswordmanager", "roboform",
+        "credentialuibroker", "consent", "lockapp", "logonui", "winlogon", "authhost"
+    };
+
+    private static readonly string[] SensitiveTitleKeywords =
+    {
+        "windows security", "user account control", "enter network credentials",
+        "windows hello", "confirm your identity", "unlock vault", "master password"
+    };
+
+    public static bool IsSensitiveWindow(string? processName, string? title = "")
+    {
+        var p = (processName ?? "").Trim().ToLowerInvariant();
+        var t = (title ?? "").Trim().ToLowerInvariant();
+        if (p.Length > 0 && SensitiveProcessSubstrings.Any(s => p.Contains(s, StringComparison.Ordinal)))
+            return true;
+        if (t.Length > 0 && SensitiveTitleKeywords.Any(k => t.Contains(k, StringComparison.Ordinal)))
+            return true;
+        return false;
+    }
     private static readonly Regex BidiRegex = new(@"[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]+", RegexOptions.Compiled);
 
     private static readonly HashSet<string> ChromeClasses = new(StringComparer.OrdinalIgnoreCase)
@@ -220,6 +248,29 @@ public static class UiTreeParser
                 }
             }
             catch { }
+        }
+
+        // Pause tree reads while a password manager or system credential prompt is in front
+        var fgWinInfo = topWindows.FirstOrDefault(w => w.Hwnd == fgHwnd);
+        string fgTitleDetected = fgWinInfo?.Title ?? "";
+        if (IsSensitiveWindow(fgPkgDetected, fgTitleDetected))
+        {
+            string reason = $"Tree reads paused while password manager or credential prompt ({fgPkgDetected}) is in front.";
+            return new ScreenSnapshot(
+                ForegroundPackage: fgPkgDetected,
+                Windows: new List<WindowSummary>(),
+                Nodes: new List<IndexedNode>(),
+                FocusedNode: null,
+                ImeUp: false,
+                ScreenHash: Sha16("SENSITIVE_PAUSED|" + fgPkgDetected),
+                AppHash: Sha16("SENSITIVE_PAUSED|" + fgPkgDetected),
+                WindowHashes: new Dictionary<string, string>(),
+                AccessibilityEngine: "nvda_hybrid_uia3_msaa",
+                AccessibilityCoverage: "paused_sensitive",
+                FallbackRecommended: "",
+                SensitivePaused: true,
+                SensitiveReason: reason
+            );
         }
 
         // Walk foreground window first + up to 5 visible top windows (for speed and multi-window dialog visibility)
@@ -494,7 +545,7 @@ public static class UiTreeParser
             if (el.TryGetCurrentPattern(ValuePattern.Pattern, out var vpObj) && vpObj is ValuePattern vp)
             {
                 editable = !vp.Current.IsReadOnly && isEnabled && (role is "Edit" or "Document" or "ComboBox");
-                valueText = CleanText(vp.Current.Value);
+                valueText = isPassword ? PasswordPlaceholder : CleanText(vp.Current.Value);
             }
         }
         catch { }
@@ -548,10 +599,10 @@ public static class UiTreeParser
         }
         catch { }
 
-        string rawText = !string.IsNullOrEmpty(valueText) ? valueText : name;
+        string rawText = isPassword ? PasswordPlaceholder : (!string.IsNullOrEmpty(valueText) ? valueText : name);
         string rawDesc = (!string.IsNullOrEmpty(valueText) && !string.IsNullOrEmpty(name) && name != valueText) ? name : helpText;
         string hint = (editable && string.IsNullOrEmpty(valueText) && !string.IsNullOrEmpty(name)) ? name : "";
-        if (editable && string.IsNullOrEmpty(valueText)) rawText = "";
+        if (!isPassword && editable && string.IsNullOrEmpty(valueText)) rawText = "";
 
         bool isInteractive = clickable || editable || scrollable || isFocused;
         bool meaningful = inScreen && (!string.IsNullOrEmpty(rawText) || !string.IsNullOrEmpty(rawDesc) || !string.IsNullOrEmpty(hint) || isInteractive);

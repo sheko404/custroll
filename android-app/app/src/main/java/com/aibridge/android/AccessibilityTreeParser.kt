@@ -54,7 +54,8 @@ data class IndexedNode(
     val moreAbove: Boolean,
     val itemCount: Int,
     val checked: Boolean,
-    val focused: Boolean
+    val focused: Boolean,
+    val isPassword: Boolean = false
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -64,9 +65,10 @@ data class IndexedNode(
         put("package", packageName)
         put("layer", layer)
         put("role", role)
-        put("text", text)
-        put("text_length", textLength)
+        put("text", if (isPassword) AccessibilityTreeParser.PASSWORD_PLACEHOLDER else text)
+        put("text_length", if (isPassword) 0 else textLength)
         put("desc", desc)
+        if (isPassword) put("is_password", true)
         if (hint.isNotEmpty()) put("hint", hint)
         if (viewId.isNotEmpty()) put("view_id", viewId)
         put("bounds", JSONArray().apply {
@@ -95,10 +97,41 @@ data class ScreenSnapshot(
     val imeUp: Boolean,
     val screenHash: String,
     val appHash: String,
-    val windowHashes: Map<String, String>
+    val windowHashes: Map<String, String>,
+    val sensitivePaused: Boolean = false,
+    val sensitiveReason: String = ""
 )
 
 object AccessibilityTreeParser {
+
+    const val PASSWORD_PLACEHOLDER = "[PASSWORD_REDACTED]"
+
+    private val SENSITIVE_PACKAGE_SUBSTRINGS = listOf(
+        "bitwarden", "onepassword", "agilebits", "lastpass", "dashlane",
+        "keepass", "enpass", "nordpass", "proton.android.pass", "roboform",
+        "keepersecurity", "zoho.vault", "authenticator", "authy", "andotp",
+        "beemdevelopment.aegis", "duomobile", "okta.android.auth",
+        "credentialmanager", "android.keychain", "samsungpass", "samsung.android.authfw",
+        "biometricprompt"
+    )
+
+    private val SENSITIVE_TITLE_KEYWORDS = listOf(
+        "confirm your pin", "confirm your pattern", "confirm your password",
+        "verify it's you", "verify your identity", "biometric", "fingerprint",
+        "use passkey", "unlock vault", "master password", "credential"
+    )
+
+    fun isSensitiveForeground(pkg: String, title: String = ""): Boolean {
+        val p = pkg.trim().lowercase()
+        val t = title.trim().lowercase()
+        if (p.isNotEmpty() && SENSITIVE_PACKAGE_SUBSTRINGS.any { p.contains(it) }) {
+            return true
+        }
+        if (t.isNotEmpty() && SENSITIVE_TITLE_KEYWORDS.any { t.contains(it) }) {
+            return true
+        }
+        return false
+    }
 
     // Strip invisible bidi / zero-width control marks (U+200B..U+200F, U+202A..U+202E, U+2066..U+2069, U+FEFF)
     private val BIDI_REGEX = Regex("[\\u200B-\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]+")
@@ -168,8 +201,9 @@ object AccessibilityTreeParser {
 
         val sortedWindows = (windows ?: emptyList()).sortedByDescending { it.layer }
 
-        // First pass to determine foreground package
+        // First pass to determine foreground package & title
         var detectedFgPkg = "unknown"
+        var detectedFgTitle = ""
         for (win in sortedWindows) {
             val wType = windowTypeName(win.type)
             if (wType == "input_method") {
@@ -181,9 +215,30 @@ object AccessibilityTreeParser {
                 val root = try { win.root } catch (_: Exception) { null }
                 if (root != null) {
                     detectedFgPkg = root.packageName?.toString() ?: "unknown"
+                    detectedFgTitle = cleanText(win.title)
                     root.recycle()
                 }
             }
+        }
+        if (detectedFgPkg == "unknown" && fallbackRoot != null) {
+            detectedFgPkg = fallbackRoot.packageName?.toString() ?: "unknown"
+        }
+
+        // Pause tree reads while a password manager or system credential prompt is in front
+        if (isSensitiveForeground(detectedFgPkg, detectedFgTitle)) {
+            val reason = "Tree reads paused while password manager or credential prompt ($detectedFgPkg) is in front."
+            return ScreenSnapshot(
+                foregroundPackage = detectedFgPkg,
+                windows = emptyList(),
+                nodes = emptyList(),
+                focusedNode = null,
+                imeUp = imeUp,
+                screenHash = sha16("SENSITIVE_PAUSED|$detectedFgPkg"),
+                appHash = sha16("SENSITIVE_PAUSED|$detectedFgPkg"),
+                windowHashes = emptyMap(),
+                sensitivePaused = true,
+                sensitiveReason = reason
+            )
         }
 
         if (sortedWindows.isNotEmpty()) {
@@ -347,7 +402,8 @@ object AccessibilityTreeParser {
             rect.right > 0 && rect.bottom > 0 &&
             rect.left < screenW && rect.top < screenH
 
-        val (rawText, _) = readRealText(node)
+        val isPwd = node.isPassword
+        val rawText = if (isPwd) PASSWORD_PLACEHOLDER else readRealText(node).first
         val rawDesc = cleanText(node.contentDescription)
         val hint = cleanText(node.hintText)
         val viewId = node.viewIdResourceName?.substringAfterLast("/") ?: ""
@@ -417,8 +473,8 @@ object AccessibilityTreeParser {
                             packageName = pkg,
                             layer = layer,
                             role = cls,
-                            text = rawText.take(maxTextLen),
-                            textLength = rawText.length,
+                            text = if (isPwd) PASSWORD_PLACEHOLDER else rawText.take(maxTextLen),
+                            textLength = if (isPwd) 0 else rawText.length,
                             desc = rawDesc.take(maxTextLen),
                             hint = hint.take(200),
                             viewId = viewId,
@@ -432,7 +488,8 @@ object AccessibilityTreeParser {
                             moreAbove = moreAbove,
                             itemCount = itemCount,
                             checked = node.isChecked,
-                            focused = node.isFocused
+                            focused = node.isFocused,
+                            isPassword = isPwd
                         )
                     )
                 }

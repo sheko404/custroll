@@ -143,13 +143,13 @@ class BridgeWebSocketClient(private val context: Context) {
     private fun connect() {
         if (!shouldRun) return
         val baseUrl = BridgeConfig.getServerUrl(context)
-        val token = BridgeConfig.getToken(context)
+        val deviceSecret = BridgeConfig.getDeviceSecret(context)
         val deviceId = BridgeConfig.getDeviceId(context)
         val deviceName = BridgeConfig.getDeviceName(context)
 
-        if (baseUrl.isBlank() || token.isBlank()) {
-            BridgeConfig.connectionStatus = "Missing URL or Token"
-            BridgeConfig.log("Cannot connect: Server URL or Token is empty.")
+        if (baseUrl.isBlank() || deviceSecret.isBlank()) {
+            BridgeConfig.connectionStatus = "Device not paired"
+            BridgeConfig.log("Cannot connect: Server URL or device credential is missing.")
             return
         }
 
@@ -157,26 +157,54 @@ class BridgeWebSocketClient(private val context: Context) {
             .replaceFirst("^http://".toRegex(), "ws://")
             .replaceFirst("^https://".toRegex(), "wss://")
             .trimEnd('/')
-
-        val url = "$wsBase/ws/device" +
-            "?device_id=${URLEncoder.encode(deviceId, "UTF-8")}" +
-            "&device_name=${URLEncoder.encode(deviceName, "UTF-8")}" +
-            "&token=${URLEncoder.encode(token, "UTF-8")}"
+        val httpBase = BridgeConfig.getHttpBaseUrl(context)
 
         BridgeConfig.connectionStatus = "Connecting..."
-        BridgeConfig.log("Connecting to $wsBase/ws/device ...")
+        BridgeConfig.log("Requesting single-use WebSocket ticket...")
 
-        val req = Request.Builder()
-            .url(url)
-            .header("Authorization", "Bearer $token")
-            .build()
+        fastWorker.execute {
+            if (!shouldRun) return@execute
+            var wsTicket = ""
+            try {
+                val ticketReq = Request.Builder()
+                    .url("$httpBase/api/ws/ticket")
+                    .header("Authorization", "Bearer $deviceSecret")
+                    .header("X-Custroll-Device-Secret", deviceSecret)
+                    .post(okhttp3.RequestBody.create(null, ByteArray(0)))
+                    .build()
+                client.newCall(ticketReq).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val body = resp.body?.string() ?: "{}"
+                        wsTicket = JSONObject(body).optString("ticket", "").trim()
+                    }
+                }
+            } catch (_: Exception) {
+            }
 
+            if (!shouldRun) return@execute
+            val url = if (wsTicket.isNotEmpty()) {
+                "$wsBase/ws/device?ticket=${URLEncoder.encode(wsTicket, "UTF-8")}&device_name=${URLEncoder.encode(deviceName, "UTF-8")}"
+            } else {
+                "$wsBase/ws/device?device_name=${URLEncoder.encode(deviceName, "UTF-8")}"
+            }
+
+            BridgeConfig.log("Connecting to $wsBase/ws/device ...")
+            val reqBuilder = Request.Builder().url(url)
+            if (wsTicket.isEmpty()) {
+                reqBuilder.header("Authorization", "Bearer $deviceSecret")
+                reqBuilder.header("X-Custroll-Device-Secret", deviceSecret)
+            }
+            openWebSocket(reqBuilder.build(), deviceName)
+        }
+    }
+
+    private fun openWebSocket(req: Request, deviceName: String) {
         webSocket = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
                 isConnected = true
                 serverRestarting = false
                 reconnectDelaySec = 2L
-                BridgeConfig.connectionStatus = "Connected"
+                BridgeConfig.updateConnectionStatus("Connected")
                 BridgeConfig.log("Connected to bridge server.")
 
                 val (w, h) = BridgeAccessibilityService.instance?.getScreenSize() ?: Pair(0, 0)
@@ -213,8 +241,17 @@ class BridgeWebSocketClient(private val context: Context) {
                             val delayMs = peek.optLong("reconnect_delay_ms", 1500L).coerceIn(500L, 10000L)
                             serverRestarting = true
                             reconnectDelaySec = ((delayMs + 999L) / 1000L).coerceAtLeast(1L)
-                            BridgeConfig.connectionStatus = "Reconnecting (server update)..."
+                            BridgeConfig.setAgentControlling(false)
+                            BridgeConfig.updateConnectionStatus("Reconnecting (server update)...")
                             BridgeConfig.log("Server is updating and restarting — reconnecting automatically...")
+                            return
+                        }
+                        "agent_control_state" -> {
+                            val active = peek.optBoolean("active", false)
+                            val cmd = peek.optString("command", "")
+                            val agent = peek.optString("agent_name", "")
+                            val label = if (agent.isNotBlank()) "$agent ($cmd)" else cmd
+                            BridgeConfig.setAgentControlling(active, label)
                             return
                         }
                     }
@@ -231,12 +268,13 @@ class BridgeWebSocketClient(private val context: Context) {
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
                 isConnected = false
+                BridgeConfig.setAgentControlling(false)
                 if (serverRestarting || code == 1012) {
                     reconnectDelaySec = reconnectDelaySec.coerceAtMost(2L)
-                    BridgeConfig.connectionStatus = "Reconnecting (server update)..."
+                    BridgeConfig.updateConnectionStatus("Reconnecting (server update)...")
                     BridgeConfig.log("Server restarted ($code $reason); reconnecting automatically...")
                 } else {
-                    BridgeConfig.connectionStatus = "Disconnected ($code)"
+                    BridgeConfig.updateConnectionStatus("Disconnected ($code)")
                     BridgeConfig.log("Closed: $code $reason")
                 }
                 scheduleReconnect()
@@ -244,12 +282,13 @@ class BridgeWebSocketClient(private val context: Context) {
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
                 isConnected = false
+                BridgeConfig.setAgentControlling(false)
                 if (serverRestarting) {
                     reconnectDelaySec = reconnectDelaySec.coerceAtMost(2L)
-                    BridgeConfig.connectionStatus = "Reconnecting (server update)..."
+                    BridgeConfig.updateConnectionStatus("Reconnecting (server update)...")
                     BridgeConfig.log("Waiting for server restart to finish...")
                 } else {
-                    BridgeConfig.connectionStatus = "Error: ${t.message}"
+                    BridgeConfig.updateConnectionStatus("Error: ${t.message}")
                     BridgeConfig.log("Connection error: ${t.message}")
                 }
                 scheduleReconnect()
@@ -272,6 +311,7 @@ class BridgeWebSocketClient(private val context: Context) {
             val params = msg.optJSONObject("params") ?: JSONObject()
 
             BridgeConfig.log("CMD: $command")
+            AuditLogManager.appendLocal(context, command)
             val svc = BridgeAccessibilityService.instance
             val result = if (svc == null) {
                 JSONObject().apply {

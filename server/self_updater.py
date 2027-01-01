@@ -73,17 +73,28 @@ class ServerAutoUpdater:
         interval_seconds: int | None = None,
         remote: str | None = None,
         branch: str | None = None,
+        require_signed_tag: bool | None = None,
+        tag_pattern: str | None = None,
         install_deps: bool | None = None,
         reconnect_delay_ms: int | None = None,
         on_notify_clients: Callable[[str, str, int], Awaitable[int]] | None = None,
         on_trigger_restart: Callable[[], None] | None = None,
     ) -> None:
         self.server_dir = Path(server_dir) if server_dir else SERVER_DIR
-        self.enabled = _env_bool("AUTO_UPDATE_ENABLED", True) if enabled is None else enabled
+        # Opt-in and OFF by default so servers never silently pull unverified remote code
+        self.enabled = _env_bool("AUTO_UPDATE_ENABLED", False) if enabled is None else enabled
         raw_interval = int(os.getenv("AUTO_UPDATE_INTERVAL_SECONDS", "300")) if interval_seconds is None else int(interval_seconds)
         self.interval_seconds = max(30, raw_interval) if interval_seconds is None else max(1, raw_interval)
         self.remote = (os.getenv("AUTO_UPDATE_REMOTE", "origin") if remote is None else remote).strip() or "origin"
         self.branch = (os.getenv("AUTO_UPDATE_BRANCH", "main") if branch is None else branch).strip() or "main"
+        self.require_signed_tag = (
+            _env_bool("AUTO_UPDATE_REQUIRE_SIGNED_TAG", True)
+            if require_signed_tag is None
+            else bool(require_signed_tag)
+        )
+        self.tag_pattern = (
+            os.getenv("AUTO_UPDATE_TAG_PATTERN", "v*") if tag_pattern is None else tag_pattern
+        ).strip() or "v*"
         self.install_deps = _env_bool("AUTO_UPDATE_INSTALL_DEPS", True) if install_deps is None else install_deps
         self.reconnect_delay_ms = (
             int(os.getenv("AUTO_UPDATE_RECONNECT_DELAY_MS", "1500"))
@@ -121,6 +132,8 @@ class ServerAutoUpdater:
     def status(self) -> dict[str, Any]:
         return {
             "enabled": self.enabled,
+            "require_signed_tag": self.require_signed_tag,
+            "tag_pattern": self.tag_pattern,
             "interval_seconds": self.interval_seconds,
             "remote": self.remote,
             "branch": self.branch,
@@ -204,38 +217,82 @@ class ServerAutoUpdater:
                 return {"ok": False, "updated": False, "status": self.last_status, "error": self.last_error}
             self.current_commit = old_commit
 
-            # Fetch latest commits from remote branch
-            rc_fetch, _, fetch_err = await _run_cmd(
-                ["git", "fetch", self.remote, self.branch, "--quiet"],
-                cwd=repo,
-                timeout=60.0,
-            )
+            # Fetch latest commits/tags from remote
+            if self.require_signed_tag:
+                rc_fetch, _, fetch_err = await _run_cmd(
+                    ["git", "fetch", self.remote, "--tags", "--quiet"],
+                    cwd=repo,
+                    timeout=60.0,
+                )
+            else:
+                rc_fetch, _, fetch_err = await _run_cmd(
+                    ["git", "fetch", self.remote, self.branch, "--quiet"],
+                    cwd=repo,
+                    timeout=60.0,
+                )
             if rc_fetch != 0:
                 self.last_status = "fetch_failed"
                 self.last_error = fetch_err or "git fetch failed"
                 logger.warning("Auto-update fetch failed: %s", self.last_error)
                 return {"ok": False, "updated": False, "status": self.last_status, "error": self.last_error}
 
-            remote_ref = f"{self.remote}/{self.branch}"
-            rc_cnt, cnt_out, cnt_err = await _run_cmd(
-                ["git", "rev-list", "--count", f"HEAD..{remote_ref}"],
-                cwd=repo,
-                timeout=15.0,
-            )
-            if rc_cnt != 0:
-                self.last_status = "rev_list_failed"
-                self.last_error = cnt_err or f"Could not compare HEAD..{remote_ref}"
-                return {"ok": False, "updated": False, "status": self.last_status, "error": self.last_error}
+            target_tag = ""
+            if self.require_signed_tag:
+                rc_tags, tags_out, _ = await _run_cmd(
+                    ["git", "tag", "-l", self.tag_pattern, "--sort=-v:refname"],
+                    cwd=repo,
+                    timeout=15.0,
+                )
+                tags = [t.strip() for t in tags_out.splitlines() if t.strip()] if rc_tags == 0 else []
+                if not tags:
+                    self.last_status = "no_signed_tag"
+                    self.last_error = f"No tag matching '{self.tag_pattern}' found."
+                    return {"ok": False, "updated": False, "status": self.last_status, "error": self.last_error}
+                target_tag = tags[0]
+                rc_ver, _, ver_err = await _run_cmd(
+                    ["git", "verify-tag", target_tag],
+                    cwd=repo,
+                    timeout=20.0,
+                )
+                if rc_ver != 0:
+                    self.last_status = "unsigned_tag_rejected"
+                    self.last_error = ver_err or f"Tag '{target_tag}' failed cryptographic signature verification."
+                    logger.warning("Refusing unsigned/unverified tag %s: %s", target_tag, self.last_error)
+                    return {"ok": False, "updated": False, "status": self.last_status, "error": self.last_error}
+                rc_tcommit, target_commit, _ = await _run_cmd(
+                    ["git", "rev-parse", f"{target_tag}^{{commit}}"],
+                    cwd=repo,
+                    timeout=15.0,
+                )
+                if rc_tcommit != 0 or not target_commit:
+                    self.last_status = "git_error"
+                    self.last_error = f"Failed to resolve commit for tag {target_tag}"
+                    return {"ok": False, "updated": False, "status": self.last_status, "error": self.last_error}
+                if target_commit == old_commit:
+                    self.last_status = "up_to_date"
+                    return {"ok": True, "updated": False, "status": "up_to_date", "commit": old_commit[:12], "tag": target_tag}
+                behind_count = 1
+            else:
+                remote_ref = f"{self.remote}/{self.branch}"
+                rc_cnt, cnt_out, cnt_err = await _run_cmd(
+                    ["git", "rev-list", "--count", f"HEAD..{remote_ref}"],
+                    cwd=repo,
+                    timeout=15.0,
+                )
+                if rc_cnt != 0:
+                    self.last_status = "rev_list_failed"
+                    self.last_error = cnt_err or f"Could not compare HEAD..{remote_ref}"
+                    return {"ok": False, "updated": False, "status": self.last_status, "error": self.last_error}
 
-            behind_count = int(cnt_out or "0")
-            if behind_count <= 0:
-                self.last_status = "up_to_date"
-                return {
-                    "ok": True,
-                    "updated": False,
-                    "status": "up_to_date",
-                    "commit": old_commit[:12],
-                }
+                behind_count = int(cnt_out or "0")
+                if behind_count <= 0:
+                    self.last_status = "up_to_date"
+                    return {
+                        "ok": True,
+                        "updated": False,
+                        "status": "up_to_date",
+                        "commit": old_commit[:12],
+                    }
 
             # Ensure tracked source files are clean (untracked .env / codes.json / two_factor.json are fine)
             rc_diff1, _, _ = await _run_cmd(["git", "diff", "--quiet"], cwd=repo, timeout=15.0)
@@ -251,12 +308,21 @@ class ServerAutoUpdater:
             old_req_hash = _file_sha256(req_file)
 
             try:
-                logger.info("Found %d new commit(s) on %s; pulling update...", behind_count, remote_ref)
-                rc_pull, _, pull_err = await _run_cmd(
-                    ["git", "pull", "--ff-only", self.remote, self.branch],
-                    cwd=repo,
-                    timeout=90.0,
-                )
+                if self.require_signed_tag and target_tag:
+                    logger.info("Verified signed tag %s; checking out...", target_tag)
+                    rc_pull, _, pull_err = await _run_cmd(
+                        ["git", "checkout", "--quiet", target_tag],
+                        cwd=repo,
+                        timeout=60.0,
+                    )
+                else:
+                    remote_ref = f"{self.remote}/{self.branch}"
+                    logger.info("Found %d new commit(s) on %s; pulling update...", behind_count, remote_ref)
+                    rc_pull, _, pull_err = await _run_cmd(
+                        ["git", "pull", "--ff-only", self.remote, self.branch],
+                        cwd=repo,
+                        timeout=90.0,
+                    )
                 if rc_pull != 0:
                     self.last_status = "pull_failed"
                     self.last_error = pull_err or "git pull --ff-only failed"

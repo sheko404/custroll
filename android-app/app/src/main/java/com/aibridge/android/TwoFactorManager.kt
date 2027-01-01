@@ -21,8 +21,12 @@ data class TwoFactorRequest(
     val challengeId: String,
     val clientIp: String,
     val location: String,
+    val agentName: String = "Unidentified Agent",
     val userAgent: String,
     val endpoint: String,
+    val method: String = "",
+    val path: String = "",
+    val nonce: String = "",
     val timestampSec: Long,
     val timeoutSec: Int,
     val receivedAtMs: Long = System.currentTimeMillis()
@@ -40,14 +44,27 @@ data class TwoFactorRequest(
                 challengeId = id,
                 clientIp = json.optString("client_ip", "Unknown").ifBlank { "Unknown" },
                 location = json.optString("location", "Unknown location").ifBlank { "Unknown location" },
+                agentName = json.optString("agent_name", "Unidentified Agent").ifBlank { "Unidentified Agent" },
                 userAgent = json.optString("user_agent", "Unknown Client").ifBlank { "Unknown Client" },
                 endpoint = json.optString("endpoint", "Login").ifBlank { "Login" },
+                method = json.optString("method", "").trim(),
+                path = json.optString("path", "").trim(),
+                nonce = json.optString("nonce", "").trim(),
                 timestampSec = json.optLong("timestamp", System.currentTimeMillis() / 1000L),
                 timeoutSec = json.optInt("timeout_sec", 60).coerceIn(5, 600)
             )
         }
     }
 }
+
+data class TwoFactorRuleInfo(
+    val ruleId: String,
+    val clientIp: String,
+    val mode: String,
+    val location: String,
+    val agentName: String,
+    val expiresAtSec: Long
+)
 
 object TwoFactorDurationValidator {
     val UNITS = listOf("Minutes", "Hours", "Days", "Weeks")
@@ -167,10 +184,10 @@ object TwoFactorManager {
         BridgeConfig.setTwoFactorEnabled(appCtx, enabled)
         BridgeWebSocketClient.activeClient?.sendTwoFactorSetting(enabled)
 
-        val token = BridgeConfig.getToken(appCtx)
+        val devSecret = BridgeConfig.getDeviceSecret(appCtx)
         val deviceId = BridgeConfig.getDeviceId(appCtx)
         val httpBase = BridgeConfig.getHttpBaseUrl(appCtx)
-        if (token.isBlank() || httpBase.isBlank()) {
+        if (devSecret.isBlank() || httpBase.isBlank()) {
             onDone?.invoke(true)
             return
         }
@@ -184,7 +201,8 @@ object TwoFactorManager {
                 }.toString()
                 val req = Request.Builder()
                     .url("$httpBase/api/2fa/settings")
-                    .header("Authorization", "Bearer $token")
+                    .header("Authorization", "Bearer $devSecret")
+                    .header("X-Custroll-Device-Secret", devSecret)
                     .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
                     .build()
                 httpClient.newCall(req).execute().use { resp ->
@@ -199,10 +217,10 @@ object TwoFactorManager {
 
     fun fetchSettingsInfo(ctx: Context, onDone: (Boolean, Boolean, Int) -> Unit) {
         val appCtx = ctx.applicationContext
-        val token = BridgeConfig.getToken(appCtx)
+        val devSecret = BridgeConfig.getDeviceSecret(appCtx)
         val deviceId = BridgeConfig.getDeviceId(appCtx)
         val httpBase = BridgeConfig.getHttpBaseUrl(appCtx)
-        if (token.isBlank() || httpBase.isBlank()) {
+        if (devSecret.isBlank() || httpBase.isBlank()) {
             onDone(false, BridgeConfig.isTwoFactorEnabled(appCtx), 0)
             return
         }
@@ -211,7 +229,8 @@ object TwoFactorManager {
                 val url = "$httpBase/api/2fa/settings?device_id=${java.net.URLEncoder.encode(deviceId, "UTF-8")}"
                 val req = Request.Builder()
                     .url(url)
-                    .header("Authorization", "Bearer $token")
+                    .header("Authorization", "Bearer $devSecret")
+                    .header("X-Custroll-Device-Secret", devSecret)
                     .get()
                     .build()
                 httpClient.newCall(req).execute().use { resp ->
@@ -231,11 +250,86 @@ object TwoFactorManager {
         }
     }
 
+    fun fetchRules(ctx: Context, onDone: (Boolean, List<TwoFactorRuleInfo>) -> Unit) {
+        val appCtx = ctx.applicationContext
+        val devSecret = BridgeConfig.getDeviceSecret(appCtx)
+        val deviceId = BridgeConfig.getDeviceId(appCtx)
+        val httpBase = BridgeConfig.getHttpBaseUrl(appCtx)
+        if (devSecret.isBlank() || httpBase.isBlank()) {
+            onDone(false, emptyList())
+            return
+        }
+        ioExecutor.execute {
+            try {
+                val url = "$httpBase/api/2fa/settings?device_id=${java.net.URLEncoder.encode(deviceId, "UTF-8")}"
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $devSecret")
+                    .header("X-Custroll-Device-Secret", devSecret)
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string() ?: "{}"
+                    if (!resp.isSuccessful) {
+                        onDone(false, emptyList())
+                        return@use
+                    }
+                    val rulesObj = JSONObject(body).optJSONObject("rules") ?: JSONObject()
+                    val list = mutableListOf<TwoFactorRuleInfo>()
+                    val keys = rulesObj.keys()
+                    while (keys.hasNext()) {
+                        val ip = keys.next()
+                        val r = rulesObj.optJSONObject(ip) ?: continue
+                        list.add(
+                            TwoFactorRuleInfo(
+                                ruleId = r.optString("rule_id", ip),
+                                clientIp = r.optString("client_ip", ip),
+                                mode = r.optString("mode", "always"),
+                                location = r.optString("location", ""),
+                                agentName = r.optString("agent_name", ""),
+                                expiresAtSec = r.optDouble("expires_at", 0.0).toLong()
+                            )
+                        )
+                    }
+                    onDone(true, list)
+                }
+            } catch (_: Exception) {
+                onDone(false, emptyList())
+            }
+        }
+    }
+
+    fun revokeRule(ctx: Context, ruleKey: String, onDone: (Boolean) -> Unit) {
+        val appCtx = ctx.applicationContext
+        val devSecret = BridgeConfig.getDeviceSecret(appCtx)
+        val httpBase = BridgeConfig.getHttpBaseUrl(appCtx)
+        if (devSecret.isBlank() || httpBase.isBlank() || ruleKey.isBlank()) {
+            onDone(false)
+            return
+        }
+        ioExecutor.execute {
+            try {
+                val encoded = java.net.URLEncoder.encode(ruleKey, "UTF-8")
+                val req = Request.Builder()
+                    .url("$httpBase/api/2fa/rules/$encoded")
+                    .header("Authorization", "Bearer $devSecret")
+                    .header("X-Custroll-Device-Secret", devSecret)
+                    .delete()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    onDone(resp.isSuccessful)
+                }
+            } catch (_: Exception) {
+                onDone(false)
+            }
+        }
+    }
+
     fun clearSavedApprovals(ctx: Context, onDone: (Boolean, Int) -> Unit) {
         val appCtx = ctx.applicationContext
-        val token = BridgeConfig.getToken(appCtx)
+        val devSecret = BridgeConfig.getDeviceSecret(appCtx)
         val httpBase = BridgeConfig.getHttpBaseUrl(appCtx)
-        if (token.isBlank() || httpBase.isBlank()) {
+        if (devSecret.isBlank() || httpBase.isBlank()) {
             onDone(false, 0)
             return
         }
@@ -243,7 +337,8 @@ object TwoFactorManager {
             try {
                 val req = Request.Builder()
                     .url("$httpBase/api/2fa/clear")
-                    .header("Authorization", "Bearer $token")
+                    .header("Authorization", "Bearer $devSecret")
+                    .header("X-Custroll-Device-Secret", devSecret)
                     .post("{}".toRequestBody("application/json; charset=utf-8".toMediaType()))
                     .build()
                 httpClient.newCall(req).execute().use { resp ->
@@ -268,9 +363,9 @@ object TwoFactorManager {
         durationValue: Int?,
         durationUnit: String
     ) {
-        val token = BridgeConfig.getToken(ctx)
+        val devSecret = BridgeConfig.getDeviceSecret(ctx)
         val httpBase = BridgeConfig.getHttpBaseUrl(ctx)
-        if (token.isBlank() || httpBase.isBlank()) return
+        if (devSecret.isBlank() || httpBase.isBlank()) return
         ioExecutor.execute {
             try {
                 val payload = JSONObject().apply {
@@ -281,7 +376,8 @@ object TwoFactorManager {
                 }.toString()
                 val req = Request.Builder()
                     .url("$httpBase/api/2fa/respond")
-                    .header("Authorization", "Bearer $token")
+                    .header("Authorization", "Bearer $devSecret")
+                    .header("X-Custroll-Device-Secret", devSecret)
                     .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
                     .build()
                 httpClient.newCall(req).execute().close()

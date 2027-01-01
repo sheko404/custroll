@@ -14,6 +14,7 @@ public sealed class FirstUseForm : Form
 {
     public TextBox IntroTextBox { get; }
     public TextBox ServerUrlTextBox { get; }
+    public TextBox PairingSecretTextBox { get; }
     public Button OpenNotificationsButton { get; }
     public Button GetStartedButton { get; }
 
@@ -25,7 +26,7 @@ public sealed class FirstUseForm : Form
             : AreWindowsNotificationsEnabled();
         bool needsServerUrl = forceShowServerUrl ?? string.IsNullOrWhiteSpace(BridgeConfig.GetServerUrl());
 
-        int baseHeight = 360 + (needsServerUrl ? 72 : 0) + (notificationsEnabled ? 0 : 48);
+        int baseHeight = 360 + (needsServerUrl ? 132 : 0) + (notificationsEnabled ? 0 : 48);
         Size = new Size(500, baseHeight);
         MinimumSize = new Size(450, 340);
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -80,7 +81,7 @@ public sealed class FirstUseForm : Form
         var serverPanel = new Panel
         {
             Dock = DockStyle.Bottom,
-            Height = 68,
+            Height = 128,
             Padding = new Padding(0, 10, 0, 0),
             Visible = needsServerUrl
         };
@@ -107,9 +108,38 @@ public sealed class FirstUseForm : Form
             Visible = needsServerUrl
         };
 
+        var pairLabel = new Label
+        {
+            Text = "Server Pairing Secret (from setup.sh)",
+            AutoSize = true,
+            ForeColor = Color.FromArgb(203, 213, 225),
+            Location = new Point(0, 68)
+        };
+
+        PairingSecretTextBox = new TextBox
+        {
+            AccessibleName = "Pairing Secret",
+            PlaceholderText = "Server pairing secret",
+            UseSystemPasswordChar = true,
+            Text = BridgeConfig.GetPairingSecret(),
+            BackColor = Color.FromArgb(15, 23, 42),
+            ForeColor = Color.FromArgb(248, 250, 252),
+            BorderStyle = BorderStyle.FixedSingle,
+            Font = new Font("Segoe UI", 10f),
+            Location = new Point(0, 92),
+            Height = 28,
+            Visible = needsServerUrl
+        };
+
         serverPanel.Controls.Add(serverLabel);
         serverPanel.Controls.Add(ServerUrlTextBox);
-        serverPanel.Resize += (_, _) => ServerUrlTextBox.Width = serverPanel.Width;
+        serverPanel.Controls.Add(pairLabel);
+        serverPanel.Controls.Add(PairingSecretTextBox);
+        serverPanel.Resize += (_, _) =>
+        {
+            ServerUrlTextBox.Width = serverPanel.Width;
+            PairingSecretTextBox.Width = serverPanel.Width;
+        };
 
         var actionPanel = new Panel
         {
@@ -158,9 +188,14 @@ public sealed class FirstUseForm : Form
         GetStartedButton.Click += (_, _) =>
         {
             var typedUrl = ServerUrlTextBox.Text.Trim();
+            var typedPair = PairingSecretTextBox.Text.Trim();
             if (!string.IsNullOrWhiteSpace(typedUrl))
             {
                 BridgeConfig.SetServerUrl(typedUrl);
+            }
+            if (!string.IsNullOrWhiteSpace(typedPair))
+            {
+                BridgeConfig.SetPairingSecret(typedPair);
             }
             BridgeConfig.SetSetupDone(true);
             DialogResult = DialogResult.OK;

@@ -205,7 +205,7 @@ class CallScheduler:
                         mime_type=entry.audio_mime_type,
                     )
                     cached_id = cached.file_id
-                    cmd_params["audio_fetch_url"] = f"{public_base_url}/api/files/fetch/{cached.file_id}?code={owner_code}"
+                    cmd_params["audio_fetch_url"] = f"{public_base_url}/api/files/fetch/{cached.file_id}"
                 elif audio_url:
                     cmd_params["audio_url"] = audio_url
 

@@ -63,13 +63,18 @@ class BridgeNotificationListenerService : NotificationListenerService() {
         }
         val subText = AccessibilityTreeParser.cleanText(extras.getCharSequence(Notification.EXTRA_SUB_TEXT))
         if (title.isEmpty() && text.isEmpty() && subText.isEmpty()) return null
+        val pkg = sbn.packageName ?: "unknown"
+        val combined = "$title $text $subText"
+        val safeTitle = if (NotificationStore.isOtpLike(pkg, title)) NotificationStore.OTP_PLACEHOLDER else title
+        val safeText = NotificationStore.redactOtpText(pkg, text, combined)
+        val safeSub = NotificationStore.redactOtpText(pkg, subText, combined)
         return CapturedNotice(
             id = sbn.id.toLong(),
             kind = "notification",
-            packageName = sbn.packageName ?: "unknown",
-            title = title,
-            text = text,
-            subText = subText,
+            packageName = pkg,
+            title = safeTitle,
+            text = safeText,
+            subText = safeSub,
             timestampMs = sbn.postTime,
             source = "notification_listener",
             key = sbn.key ?: "",

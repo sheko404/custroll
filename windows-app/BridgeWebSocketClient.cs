@@ -1,3 +1,4 @@
+using System.Net.Http;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
@@ -7,6 +8,7 @@ namespace Custroll.Windows;
 
 public sealed class BridgeWebSocketClient : IDisposable
 {
+    private static readonly HttpClient TicketHttp = new() { Timeout = TimeSpan.FromSeconds(15) };
     private readonly WindowsBridgeController _controller;
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private CancellationTokenSource? _cts;
@@ -33,6 +35,7 @@ public sealed class BridgeWebSocketClient : IDisposable
     public void Stop()
     {
         BridgeConfig.IsBridgeRunning = false;
+        BridgeConfig.SetAgentControlling(false);
         if (TwoFactorManager.ActiveWsClient == this)
             TwoFactorManager.ActiveWsClient = null;
         _activeWs = null;
@@ -98,14 +101,14 @@ public sealed class BridgeWebSocketClient : IDisposable
         while (!ct.IsCancellationRequested)
         {
             var baseUrl = BridgeConfig.GetServerUrl();
-            var token = BridgeConfig.GetToken();
+            var deviceSecret = BridgeConfig.GetDeviceSecret();
             var deviceId = BridgeConfig.GetDeviceId();
             var deviceName = BridgeConfig.GetDeviceName();
 
-            if (string.IsNullOrWhiteSpace(baseUrl) || string.IsNullOrWhiteSpace(token))
+            if (string.IsNullOrWhiteSpace(baseUrl) || string.IsNullOrWhiteSpace(deviceSecret))
             {
-                BridgeConfig.ConnectionStatus = "Missing URL or Code";
-                BridgeConfig.Log("Cannot connect: Server URL or pairing code is empty.");
+                BridgeConfig.ConnectionStatus = "Device not paired";
+                BridgeConfig.Log("Cannot connect: Server URL or device credential is missing.");
                 return;
             }
 
@@ -113,15 +116,36 @@ public sealed class BridgeWebSocketClient : IDisposable
                 .Replace("https://", "wss://", StringComparison.OrdinalIgnoreCase)
                 .Replace("http://", "ws://", StringComparison.OrdinalIgnoreCase)
                 .TrimEnd('/');
+            var httpBase = BridgeConfig.GetHttpBaseUrl();
 
-            var uri = new Uri(
-                $"{wsBase}/ws/device?device_id={Uri.EscapeDataString(deviceId)}" +
-                $"&device_name={Uri.EscapeDataString(deviceName)}" +
-                $"&token={Uri.EscapeDataString(token)}");
+            string wsTicket = "";
+            try
+            {
+                using var ticketReq = new HttpRequestMessage(HttpMethod.Post, $"{httpBase}/api/ws/ticket");
+                ticketReq.Headers.TryAddWithoutValidation("Authorization", $"Bearer {deviceSecret}");
+                ticketReq.Headers.TryAddWithoutValidation("X-Custroll-Device-Secret", deviceSecret);
+                using var ticketResp = await TicketHttp.SendAsync(ticketReq, ct);
+                if (ticketResp.IsSuccessStatusCode)
+                {
+                    var tBody = await ticketResp.Content.ReadAsStringAsync(ct);
+                    using var tDoc = JsonDocument.Parse(tBody);
+                    if (tDoc.RootElement.TryGetProperty("ticket", out var tEl))
+                        wsTicket = (tEl.GetString() ?? "").Trim();
+                }
+            }
+            catch { }
+
+            var uri = !string.IsNullOrEmpty(wsTicket)
+                ? new Uri($"{wsBase}/ws/device?ticket={Uri.EscapeDataString(wsTicket)}&device_name={Uri.EscapeDataString(deviceName)}")
+                : new Uri($"{wsBase}/ws/device?device_name={Uri.EscapeDataString(deviceName)}");
 
             using var ws = new ClientWebSocket();
             ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(25);
-            ws.Options.SetRequestHeader("Authorization", $"Bearer {token}");
+            if (string.IsNullOrEmpty(wsTicket))
+            {
+                ws.Options.SetRequestHeader("Authorization", $"Bearer {deviceSecret}");
+                ws.Options.SetRequestHeader("X-Custroll-Device-Secret", deviceSecret);
+            }
 
             try
             {
@@ -258,8 +282,18 @@ public sealed class BridgeWebSocketClient : IDisposable
                 int delayMs = root.TryGetProperty("reconnect_delay_ms", out var dEl) && dEl.TryGetInt32(out var ms) ? ms : 1500;
                 _serverRestarting = true;
                 _requestedReconnectDelaySec = Math.Clamp((delayMs + 999) / 1000, 1, 5);
+                BridgeConfig.SetAgentControlling(false);
                 BridgeConfig.ConnectionStatus = "Reconnecting (server update)...";
                 BridgeConfig.Log("Server is updating and restarting — reconnecting automatically...");
+                return;
+            }
+            if (type == "agent_control_state")
+            {
+                bool active = root.TryGetProperty("active", out var aEl) && aEl.ValueKind == JsonValueKind.True;
+                string cmd = root.TryGetProperty("command", out var cEl) ? (cEl.GetString() ?? "") : "";
+                string ag = root.TryGetProperty("agent_name", out var agEl) ? (agEl.GetString() ?? "") : "";
+                string label = !string.IsNullOrWhiteSpace(ag) ? $"{ag} ({cmd})" : cmd;
+                BridgeConfig.SetAgentControlling(active, label);
                 return;
             }
             if (type != "command") return;
@@ -269,6 +303,7 @@ public sealed class BridgeWebSocketClient : IDisposable
             JsonElement paramsEl = root.TryGetProperty("params", out var pEl) ? pEl.Clone() : default;
 
             BridgeConfig.Log($"CMD: {command}");
+            AuditLogManager.AppendLocal(command);
             var resultObj = _controller.HandleCommand(command, paramsEl);
             resultObj["id"] = reqId;
             await SendJsonAsync(ws, resultObj.ToJsonString(), ct);

@@ -129,7 +129,6 @@
     <h1>Custroll</h1>
     <label for="tokenInput" class="muted">8-Char Code:</label>
     <input id="tokenInput" type="text" placeholder="e.g. K7M9P2X4" maxlength="10" size="12" style="text-transform:uppercase;letter-spacing:1px;" />
-    <button type="button" id="newCodeBtn" class="secondary">New 8-Char Code</button>
     <label for="deviceSelect" class="muted">Device:</label>
     <select id="deviceSelect" aria-label="Connected Android Device"></select>
     <button type="button" id="connectBtn">Refresh Devices</button>
@@ -137,7 +136,7 @@
     <button type="button" id="screenshotBtn" class="secondary">Take Screenshot</button>
   </header>
 
-  <div id="statusBox" class="status" role="status" aria-live="polite">Ready. Enter token (or pass ?token=...) and click Refresh Devices.</div>
+  <div id="statusBox" class="status" role="status" aria-live="polite">Ready. Enter your 8-character code and click Refresh Devices.</div>
   <div id="twoFaBanner" class="status" role="status" aria-live="polite" style="display:none; background:#1e3a5f; color:#fde047; font-weight:600; border-bottom:1px solid #334155;"></div>
 
   <main class="grid">
@@ -229,26 +228,9 @@
     let lastScreenW = 1080;
     let lastScreenH = 2400;
 
-    const initialCode = params.get('code') || params.get('token');
-    if (initialCode) {
-      tokenInput.value = initialCode.toUpperCase();
-      localStorage.setItem('bridge_token', tokenInput.value);
-    } else if (localStorage.getItem('bridge_token')) {
+    if (localStorage.getItem('bridge_token')) {
       tokenInput.value = localStorage.getItem('bridge_token');
     }
-
-    document.getElementById('newCodeBtn').onclick = async () => {
-      try {
-        const res = await fetch('/api/codes/new', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-        const data = await res.json();
-        tokenInput.value = data.code;
-        localStorage.setItem('bridge_token', data.code);
-        setStatus(`Generated new isolated 8-char code: ${data.code}\nPut this code in your Android app (Auth Token field) and your AI agent.`);
-        refreshDevices();
-      } catch (e) {
-        setStatus('Error generating code: ' + e.message);
-      }
-    };
 
     tokenInput.addEventListener('change', () => {
       localStorage.setItem('bridge_token', tokenInput.value.trim());

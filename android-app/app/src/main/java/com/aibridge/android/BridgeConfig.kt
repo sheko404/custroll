@@ -12,6 +12,8 @@ object BridgeConfig {
     private const val PREFS = "android_ai_bridge_prefs"
     private const val KEY_URL = "server_url"
     private const val KEY_TOKEN = "auth_token"
+    private const val KEY_DEVICE_SECRET = "device_secret"
+    private const val KEY_PAIRING_SECRET = "pairing_secret"
     private const val KEY_DEVICE_ID = "device_id"
     private const val KEY_DEVICE_NAME = "device_name"
     private const val KEY_SETUP_DONE = "setup_done"
@@ -26,6 +28,23 @@ object BridgeConfig {
 
     @Volatile
     var isBridgeRunning: Boolean = false
+
+    @Volatile
+    var isAgentControlling: Boolean = false
+
+    @Volatile
+    var activeControlLabel: String = ""
+
+    fun updateConnectionStatus(status: String) {
+        connectionStatus = status
+        notifyListeners()
+    }
+
+    fun setAgentControlling(active: Boolean, label: String = "") {
+        isAgentControlling = active
+        activeControlLabel = if (active) label else ""
+        notifyListeners()
+    }
 
     private val logs = CopyOnWriteArrayList<String>()
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
@@ -84,6 +103,7 @@ object BridgeConfig {
         val editor = sp.edit().putString(KEY_URL, normalized)
         if (changed) {
             editor.putString(KEY_TOKEN, "")
+            editor.putString(KEY_DEVICE_SECRET, "")
         }
         editor.apply()
         notifyListeners()
@@ -93,6 +113,33 @@ object BridgeConfig {
     fun getToken(ctx: Context): String {
         val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         return sp.getString(KEY_TOKEN, "") ?: ""
+    }
+
+    fun getDeviceSecret(ctx: Context): String {
+        val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return sp.getString(KEY_DEVICE_SECRET, "") ?: ""
+    }
+
+    fun setDeviceSecret(ctx: Context, secret: String) {
+        val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        sp.edit().putString(KEY_DEVICE_SECRET, secret.trim()).apply()
+    }
+
+    fun getPairingSecret(ctx: Context): String {
+        val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return sp.getString(KEY_PAIRING_SECRET, "") ?: ""
+    }
+
+    fun setPairingSecret(ctx: Context, secret: String) {
+        val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        sp.edit().putString(KEY_PAIRING_SECRET, secret.trim()).apply()
+    }
+
+    fun setDeviceId(ctx: Context, id: String) {
+        val clean = id.trim()
+        if (clean.isEmpty()) return
+        val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        sp.edit().putString(KEY_DEVICE_ID, clean).apply()
     }
 
     fun getDeviceId(ctx: Context): String {

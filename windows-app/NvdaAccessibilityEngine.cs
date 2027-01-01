@@ -398,7 +398,7 @@ public static class NvdaAccessibilityEngine
                                 ? TreeGuard.VerifyMaskedLength(finalText, after, false, allowAppend: false)
                                 : after == finalText || after.Contains(text, StringComparison.Ordinal);
                         if (passed)
-                            return new SemanticSetTextResult(true, !isMasked, isMasked, after, "UIA3_VALUE_PATTERN", true);
+                            return new SemanticSetTextResult(true, !isMasked, isMasked, isMasked ? UiTreeParser.PasswordPlaceholder : after, "UIA3_VALUE_PATTERN", true);
                     }
                 }
                 catch { }
@@ -419,7 +419,7 @@ public static class NvdaAccessibilityEngine
                                 ? TreeGuard.VerifyMaskedLength(finalText, after, false, allowAppend: false)
                                 : after == finalText || after.Contains(text, StringComparison.Ordinal);
                         if (passed)
-                            return new SemanticSetTextResult(true, !isMasked, isMasked, after, "UIA3_LEGACY_IACCESSIBLE", true);
+                            return new SemanticSetTextResult(true, !isMasked, isMasked, isMasked ? UiTreeParser.PasswordPlaceholder : after, "UIA3_LEGACY_IACCESSIBLE", true);
                     }
                 }
                 catch { }
@@ -640,7 +640,7 @@ public static class NvdaAccessibilityEngine
 
         string role = MapControlType(controlTypeId, ariaRole);
 
-        string valueText = UiTreeParser.CleanText(GetCachedString(el, UIA_ValueValuePropertyId));
+        string valueText = isPassword ? UiTreeParser.PasswordPlaceholder : UiTreeParser.CleanText(GetCachedString(el, UIA_ValueValuePropertyId));
         bool hasValuePat = GetCachedBool(el, UIA_IsValuePatternAvailablePropertyId);
         bool valueReadOnly = GetCachedBool(el, UIA_ValueIsReadOnlyPropertyId);
         bool hasInvoke = GetCachedBool(el, UIA_IsInvokePatternAvailablePropertyId);
@@ -649,8 +649,8 @@ public static class NvdaAccessibilityEngine
         bool hasExpand = GetCachedBool(el, UIA_IsExpandCollapsePatternAvailablePropertyId);
         bool hasTextPat = GetCachedBool(el, UIA_IsTextPatternAvailablePropertyId);
 
-        // Only query TextPattern on Edit controls (or focused/explicit full Document) while under half budget
-        if (string.IsNullOrEmpty(valueText) && hasTextPat &&
+        // Only query TextPattern on non-password Edit controls (or focused/explicit full Document) while under half budget
+        if (!isPassword && string.IsNullOrEmpty(valueText) && hasTextPat &&
             (role == "Edit" || (readDocTextPattern && role == "Document" && isFocused)) &&
             sw.ElapsedMilliseconds < budgetMs / 2)
         {
@@ -687,10 +687,10 @@ public static class NvdaAccessibilityEngine
             }
         }
 
-        string rawText = !string.IsNullOrEmpty(valueText) ? valueText : name;
+        string rawText = isPassword ? UiTreeParser.PasswordPlaceholder : (!string.IsNullOrEmpty(valueText) ? valueText : name);
         string rawDesc = (!string.IsNullOrEmpty(valueText) && !string.IsNullOrEmpty(name) && name != valueText) ? name : helpText;
         string hint = (editable && string.IsNullOrEmpty(valueText) && !string.IsNullOrEmpty(name)) ? name : "";
-        if (editable && string.IsNullOrEmpty(valueText)) rawText = "";
+        if (!isPassword && editable && string.IsNullOrEmpty(valueText)) rawText = "";
 
         EmitNodeIfMeaningful(
             windowId, windowType, pkg, layer, role, rawText, rawDesc, hint, automationId,
@@ -878,22 +878,23 @@ public static class NvdaAccessibilityEngine
         catch { }
 
         string name = "", val = "", desc = "", defAct = "";
+        bool isPassword = (state & STATE_SYSTEM_PROTECTED) != 0;
         try { name = UiTreeParser.CleanText(acc.get_accName(childId)); } catch { }
-        try { val = UiTreeParser.CleanText(acc.get_accValue(childId)); } catch { }
+        if (isPassword) { val = UiTreeParser.PasswordPlaceholder; }
+        else { try { val = UiTreeParser.CleanText(acc.get_accValue(childId)); } catch { } }
         try { desc = UiTreeParser.CleanText(acc.get_accDescription(childId)); } catch { }
         try { defAct = UiTreeParser.CleanText(acc.get_accDefaultAction(childId)); } catch { }
 
         bool isFocused = (state & STATE_SYSTEM_FOCUSED) != 0;
-        bool isPassword = (state & STATE_SYSTEM_PROTECTED) != 0;
         bool isChecked = (state & (STATE_SYSTEM_CHECKED | STATE_SYSTEM_SELECTED)) != 0;
         bool isEnabled = (state & STATE_SYSTEM_UNAVAILABLE) == 0;
         bool editable = isEnabled && (role is "Edit" or "Document" or "ComboBox") && (state & STATE_SYSTEM_READONLY) == 0;
         bool clickable = ClickableRoles.Contains(role) || !string.IsNullOrEmpty(defAct) || (state & STATE_SYSTEM_LINKED) != 0;
 
-        string rawText = !string.IsNullOrEmpty(val) ? val : name;
+        string rawText = isPassword ? UiTreeParser.PasswordPlaceholder : (!string.IsNullOrEmpty(val) ? val : name);
         string rawDesc = (!string.IsNullOrEmpty(val) && !string.IsNullOrEmpty(name) && name != val) ? name : desc;
         string hint = (editable && string.IsNullOrEmpty(val) && !string.IsNullOrEmpty(name)) ? name : "";
-        if (editable && string.IsNullOrEmpty(val)) rawText = "";
+        if (!isPassword && editable && string.IsNullOrEmpty(val)) rawText = "";
 
         EmitNodeIfMeaningful(
             windowId, windowType, pkg, layer, role, rawText, rawDesc, hint, viewId: "",
@@ -982,6 +983,10 @@ public static class NvdaAccessibilityEngine
         ref int counter,
         string path)
     {
+        if (isPassword)
+        {
+            rawText = UiTreeParser.PasswordPlaceholder;
+        }
         bool inScreen = r > 0 && b > 0 && l < screenW && t < screenH;
         bool isInteractive = clickable || editable || scrollable || isFocused;
         bool meaningful = inScreen && (!string.IsNullOrEmpty(rawText) || !string.IsNullOrEmpty(rawDesc) || !string.IsNullOrEmpty(hint) || isInteractive);
@@ -990,7 +995,7 @@ public static class NvdaAccessibilityEngine
         string dedup = $"{windowId}:{l / 2},{t / 2},{r / 2},{b / 2}:{Take(rawText, 40)}:{Take(rawDesc, 40)}";
         if (!seenBounds.Add(dedup)) return;
 
-        string hashLine = $"{windowId}:{role}:{Take(rawText, 200)}:{rawText.Length}:{Take(rawDesc, 200)}:{l},{t},{r},{b}:{isChecked}:{isFocused}\n";
+        string hashLine = $"{windowId}:{role}:{Take(rawText, 200)}:{(isPassword ? 0 : rawText.Length)}:{Take(rawDesc, 200)}:{l},{t},{r},{b}:{isChecked}:{isFocused}\n";
         hashParts.Append(hashLine);
         pkgHashParts.Append(hashLine);
         if (isFgAppWindow) appHashParts.Append(hashLine);
@@ -1022,8 +1027,8 @@ public static class NvdaAccessibilityEngine
             PackageName: pkg,
             Layer: layer,
             Role: role,
-            Text: Take(rawText, maxTextLen),
-            TextLength: rawText.Length,
+            Text: isPassword ? UiTreeParser.PasswordPlaceholder : Take(rawText, maxTextLen),
+            TextLength: isPassword ? 0 : rawText.Length,
             Desc: Take(rawDesc, maxTextLen),
             Hint: Take(hint, 200),
             ViewId: viewId,

@@ -26,9 +26,12 @@ class SettingsActivity : AppCompatActivity() {
 
     private lateinit var backBtn: MaterialButton
     private lateinit var serverUrlInput: TextInputEditText
+    private lateinit var pairingSecretInput: TextInputEditText
     private lateinit var saveServerUrlBtn: MaterialButton
     private lateinit var twoFactorCheckBox: CheckBox
+    private lateinit var manageApprovalsBtn: MaterialButton
     private lateinit var clearApprovalsBtn: MaterialButton
+    private lateinit var viewAuditLogBtn: MaterialButton
     private lateinit var currentVersionText: TextView
     private lateinit var checkUpdatesBtn: MaterialButton
     private lateinit var settingsUpdateBannerBtn: MaterialButton
@@ -55,9 +58,12 @@ class SettingsActivity : AppCompatActivity() {
 
         backBtn = findViewById(R.id.settingsBackBtn)
         serverUrlInput = findViewById(R.id.serverUrlInput)
+        pairingSecretInput = findViewById(R.id.pairingSecretInput)
         saveServerUrlBtn = findViewById(R.id.saveServerUrlBtn)
         twoFactorCheckBox = findViewById(R.id.twoFactorCheckBox)
+        manageApprovalsBtn = findViewById(R.id.manageApprovalsBtn)
         clearApprovalsBtn = findViewById(R.id.clearApprovalsBtn)
+        viewAuditLogBtn = findViewById(R.id.viewAuditLogBtn)
         currentVersionText = findViewById(R.id.currentVersionText)
         checkUpdatesBtn = findViewById(R.id.checkUpdatesBtn)
         settingsUpdateBannerBtn = findViewById(R.id.settingsUpdateBannerBtn)
@@ -69,13 +75,18 @@ class SettingsActivity : AppCompatActivity() {
         backBtn.setOnClickListener { finish() }
 
         serverUrlInput.setText(BridgeConfig.getHttpBaseUrl(this))
+        pairingSecretInput.setText(BridgeConfig.getPairingSecret(this))
         saveServerUrlBtn.setOnClickListener {
             val raw = serverUrlInput.text?.toString()?.trim().orEmpty()
+            val pairSecret = pairingSecretInput.text?.toString()?.trim().orEmpty()
             if (raw.isBlank()) {
                 Toast.makeText(this, "Enter your Custroll server URL (e.g. https://bridge.example.com).", Toast.LENGTH_LONG).show()
                 return@setOnClickListener
             }
             val changed = BridgeConfig.setServerUrl(this, raw)
+            if (pairSecret.isNotEmpty()) {
+                BridgeConfig.setPairingSecret(this, pairSecret)
+            }
             serverUrlInput.setText(BridgeConfig.getHttpBaseUrl(this))
             if (changed && BridgeConfig.isBridgeRunning) {
                 val stopIntent = Intent(this, BridgeForegroundService::class.java).apply {
@@ -85,7 +96,7 @@ class SettingsActivity : AppCompatActivity() {
             }
             Toast.makeText(
                 this,
-                if (changed) "Server URL saved. Return to the main screen to connect." else "Server URL unchanged.",
+                if (changed || pairSecret.isNotEmpty()) "Server settings saved. Return to the main screen to pair/connect." else "Server settings unchanged.",
                 Toast.LENGTH_SHORT
             ).show()
             refreshSavedApprovalsVisibility()
@@ -109,6 +120,14 @@ class SettingsActivity : AppCompatActivity() {
             }
         }
 
+        manageApprovalsBtn.setOnClickListener {
+            showManageApprovalsDialog()
+        }
+
+        viewAuditLogBtn.setOnClickListener {
+            showAuditLogDialog()
+        }
+
         clearApprovalsBtn.setOnClickListener {
             MaterialAlertDialogBuilder(this)
                 .setTitle("Clear Saved Approvals")
@@ -120,6 +139,7 @@ class SettingsActivity : AppCompatActivity() {
                         runOnUiThread {
                             clearApprovalsBtn.isEnabled = true
                             if (ok) {
+                                manageApprovalsBtn.visibility = View.GONE
                                 clearApprovalsBtn.visibility = View.GONE
                                 MaterialAlertDialogBuilder(this)
                                     .setTitle("Approvals Cleared")
@@ -174,8 +194,76 @@ class SettingsActivity : AppCompatActivity() {
         TwoFactorManager.fetchSettingsInfo(this) { ok, _, count ->
             runOnUiThread {
                 if (!isFinishing && !isDestroyed && ok) {
-                    clearApprovalsBtn.visibility = if (count > 0) View.VISIBLE else View.GONE
+                    val vis = if (count > 0) View.VISIBLE else View.GONE
+                    manageApprovalsBtn.visibility = vis
+                    clearApprovalsBtn.visibility = vis
                 }
+            }
+        }
+    }
+
+    private fun showManageApprovalsDialog() {
+        TwoFactorManager.fetchRules(this) { ok, rules ->
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (!ok || rules.isEmpty()) {
+                    Toast.makeText(this, "No saved approvals found.", Toast.LENGTH_SHORT).show()
+                    refreshSavedApprovalsVisibility()
+                    return@runOnUiThread
+                }
+                val labels = rules.map { r ->
+                    val agent = if (r.agentName.isNotBlank()) " (${r.agentName})" else ""
+                    val expStr = if (r.expiresAtSec > 0) {
+                        val fmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault())
+                        " • expires ${fmt.format(java.util.Date(r.expiresAtSec * 1000L))}"
+                    } else ""
+                    "${r.clientIp}$agent • ${r.mode}$expStr"
+                }.toTypedArray()
+
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("Revoke a Saved Approval")
+                    .setItems(labels) { _, which ->
+                        val target = rules[which]
+                        MaterialAlertDialogBuilder(this)
+                            .setTitle("Revoke Approval")
+                            .setMessage("Revoke approval for ${target.clientIp}?")
+                            .setNegativeButton("Cancel", null)
+                            .setPositiveButton("Revoke") { _, _ ->
+                                TwoFactorManager.revokeRule(this, target.ruleId) { revoked ->
+                                    runOnUiThread {
+                                        Toast.makeText(
+                                            this,
+                                            if (revoked) "Revoked ${target.clientIp}." else "Failed to revoke rule.",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                        refreshSavedApprovalsVisibility()
+                                    }
+                                }
+                            }
+                            .show()
+                    }
+                    .setNegativeButton("Close", null)
+                    .show()
+            }
+        }
+    }
+
+    private fun showAuditLogDialog() {
+        AuditLogManager.fetchRecent(this, 50) { entries ->
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val body = if (entries.isEmpty()) {
+                    "No agent activity recorded yet."
+                } else {
+                    entries.joinToString("\n\n") { e ->
+                        "${e.timeIso}\n${e.endpoint} • ${e.twoFactorDecision}\nIP: ${e.clientIp} • Agent: ${e.agentName} • Device: ${e.deviceId}"
+                    }
+                }
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("Activity Audit Log (Last ${entries.size})")
+                    .setMessage(body)
+                    .setPositiveButton("Close", null)
+                    .show()
             }
         }
     }

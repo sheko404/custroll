@@ -47,6 +47,7 @@ class MainActivity : AppCompatActivity() {
     // Smart First-Use Introduction controls
     private lateinit var stepServerCard: View
     private lateinit var onboardingServerUrlInput: TextInputEditText
+    private lateinit var onboardingPairingSecretInput: TextInputEditText
     private lateinit var saveOnboardingServerBtn: MaterialButton
     private lateinit var step1Card: View
     private lateinit var step2Card: View
@@ -97,6 +98,7 @@ class MainActivity : AppCompatActivity() {
 
         stepServerCard = findViewById(R.id.stepServerCard)
         onboardingServerUrlInput = findViewById(R.id.onboardingServerUrlInput)
+        onboardingPairingSecretInput = findViewById(R.id.onboardingPairingSecretInput)
         saveOnboardingServerBtn = findViewById(R.id.saveOnboardingServerBtn)
         step1Card = findViewById(R.id.step1Card)
         step2Card = findViewById(R.id.step2Card)
@@ -129,10 +131,10 @@ class MainActivity : AppCompatActivity() {
             showOnboardingScreen()
         }
 
-        // Auto-generate a private 8-character code on first launch once a server URL is configured
+        // Auto-pair or generate private 8-character code once server URL is configured
         if (BridgeConfig.getHttpBaseUrl(this).isBlank()) {
             showServerNotConfiguredPrompt()
-        } else if (BridgeConfig.getToken(this).isBlank()) {
+        } else if (BridgeConfig.getDeviceSecret(this).isBlank() || BridgeConfig.getToken(this).isBlank()) {
             requestNewCodeFromServer()
         } else {
             updatePromptBox(BridgeConfig.getToken(this))
@@ -164,14 +166,18 @@ class MainActivity : AppCompatActivity() {
     private fun setupOnboardingActions() {
         saveOnboardingServerBtn.setOnClickListener {
             val raw = onboardingServerUrlInput.text?.toString()?.trim().orEmpty()
+            val pairSecret = onboardingPairingSecretInput.text?.toString()?.trim().orEmpty()
             if (raw.isBlank()) {
                 Toast.makeText(this, "Enter your Custroll server URL first.", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
             BridgeConfig.setServerUrl(this, raw)
-            Toast.makeText(this, "Server URL saved.", Toast.LENGTH_SHORT).show()
+            if (pairSecret.isNotEmpty()) {
+                BridgeConfig.setPairingSecret(this, pairSecret)
+            }
+            Toast.makeText(this, "Server settings saved.", Toast.LENGTH_SHORT).show()
             refreshOnboardingSteps()
-            if (BridgeConfig.getToken(this).isBlank()) {
+            if (BridgeConfig.getDeviceSecret(this).isBlank() || BridgeConfig.getToken(this).isBlank()) {
                 requestNewCodeFromServer()
             }
         }
@@ -213,14 +219,18 @@ class MainActivity : AppCompatActivity() {
 
         finishSetupBtn.setOnClickListener {
             val typedUrl = onboardingServerUrlInput.text?.toString()?.trim().orEmpty()
+            val typedPair = onboardingPairingSecretInput.text?.toString()?.trim().orEmpty()
             if (BridgeConfig.getServerUrl(this).isBlank() && typedUrl.isNotBlank()) {
                 BridgeConfig.setServerUrl(this, typedUrl)
+            }
+            if (typedPair.isNotBlank()) {
+                BridgeConfig.setPairingSecret(this, typedPair)
             }
             BridgeConfig.setSetupDone(this, true)
             showMainScreen()
             if (BridgeConfig.getHttpBaseUrl(this).isBlank()) {
                 showServerNotConfiguredPrompt()
-            } else if (BridgeConfig.getToken(this).isBlank()) {
+            } else if (BridgeConfig.getDeviceSecret(this).isBlank() || BridgeConfig.getToken(this).isBlank()) {
                 requestNewCodeFromServer()
             }
         }
@@ -239,8 +249,8 @@ class MainActivity : AppCompatActivity() {
                     openSettingsActivity()
                     return@setOnClickListener
                 }
-                if (BridgeConfig.getToken(this).isBlank()) {
-                    Toast.makeText(this, "Generating your pairing code, please wait...", Toast.LENGTH_SHORT).show()
+                if (BridgeConfig.getDeviceSecret(this).isBlank() || BridgeConfig.getToken(this).isBlank()) {
+                    Toast.makeText(this, "Pairing device, please wait...", Toast.LENGTH_SHORT).show()
                     requestNewCodeFromServer()
                     return@setOnClickListener
                 }
@@ -309,11 +319,11 @@ You can control my Android phone using Custroll v3.
 My private 8-character pairing code is: $code
 
 1. Browser control (e.g. Instinct):
-   Open: $base/control?code=$code
+   Open: $base/control (enter your 8-character code on the page)
 
 2. HTTP / curl API (preferred — text-first, deterministic, no fixed sleeps):
-   Full guide & coordinate rules: $base/agent-guide?code=$code
-   Auth header: Authorization: Bearer $code
+   Full guide & coordinate rules: GET $base/agent-guide (with Authorization header)
+   Auth header: Authorization: Bearer $code (never put the code in URL query strings)
    - GET $base/api/about (device geometry, rotation, capabilities)
    - GET $base/api/screen?format=text (merged multi-window tree including system dialogs, focused node, window stack, screen_hash)
    - GET $base/api/wait?until=idle|text|screen_change|package&timeout_ms=5000 (wait deterministically instead of sleeping)
@@ -350,17 +360,51 @@ My private 8-character pairing code is: $code
             return
         }
         val devName = BridgeConfig.getDeviceName(this)
+        val devId = BridgeConfig.getDeviceId(this)
+        val existingDeviceSecret = BridgeConfig.getDeviceSecret(this)
+        val pairingSecret = BridgeConfig.getPairingSecret(this)
+
+        if (existingDeviceSecret.isBlank() && pairingSecret.isBlank()) {
+            promptBox.setText(
+                "Enter your Server Pairing Secret in Settings to pair this device with $httpBase."
+            )
+            return
+        }
+
         bgExecutor.execute {
             try {
-                val payload = JSONObject().put("label", devName).toString()
-                val req = Request.Builder()
-                    .url("$httpBase/api/codes/new")
-                    .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                    .build()
+                val req = if (existingDeviceSecret.isNotBlank()) {
+                    val payload = JSONObject().put("label", devName).toString()
+                    Request.Builder()
+                        .url("$httpBase/api/codes/new")
+                        .header("Authorization", "Bearer $existingDeviceSecret")
+                        .header("X-Custroll-Device-Secret", existingDeviceSecret)
+                        .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                        .build()
+                } else {
+                    val payload = JSONObject()
+                        .put("label", devName)
+                        .put("device_id", devId)
+                        .toString()
+                    Request.Builder()
+                        .url("$httpBase/api/devices/pair")
+                        .header("X-Custroll-Pairing-Secret", pairingSecret)
+                        .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                        .build()
+                }
                 httpClient.newCall(req).execute().use { resp ->
                     val body = resp.body?.string() ?: ""
                     if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
-                    val code = JSONObject(body).getString("code").trim().uppercase()
+                    val json = JSONObject(body)
+                    val code = json.getString("code").trim().uppercase()
+                    val returnedSecret = json.optString("device_secret", "").trim()
+                    val returnedDeviceId = json.optString("device_id", "").trim()
+                    if (returnedSecret.isNotEmpty()) {
+                        BridgeConfig.setDeviceSecret(this, returnedSecret)
+                    }
+                    if (returnedDeviceId.isNotEmpty()) {
+                        BridgeConfig.setDeviceId(this, returnedDeviceId)
+                    }
                     BridgeConfig.save(this, BridgeConfig.getServerUrl(this), code, devName)
                     // Sync default Two-Factor Authentication setting (enabled by default) immediately
                     TwoFactorManager.syncSettingToServer(this, BridgeConfig.isTwoFactorEnabled(this))
@@ -370,34 +414,31 @@ My private 8-character pairing code is: $code
                 }
             } catch (e: Exception) {
                 runOnUiThread {
-                    promptBox.setText("Could not reach Custroll server ($httpBase). Check internet and reopen app.\nError: ${e.message}")
+                    promptBox.setText("Could not pair with Custroll server ($httpBase). Check your Server URL and Pairing Secret in Settings.\nError: ${e.message}")
                 }
             }
         }
     }
 
     private fun rotateCodeOnServer() {
-        val currentCode = BridgeConfig.getToken(this).trim()
+        val devSecret = BridgeConfig.getDeviceSecret(this).trim()
         val httpBase = getHttpBaseUrl()
         val devName = BridgeConfig.getDeviceName(this)
+        if (devSecret.isEmpty()) {
+            requestNewCodeFromServer()
+            return
+        }
 
         changeCodeBtn.isEnabled = false
         changeCodeBtn.text = "Changing..."
 
         bgExecutor.execute {
             try {
-                val reqBuilder = if (currentCode.isNotEmpty()) {
-                    Request.Builder()
-                        .url("$httpBase/api/codes/rotate")
-                        .header("Authorization", "Bearer $currentCode")
-                        .header("X-Custroll-Device-Id", BridgeConfig.getDeviceId(this))
-                        .post("{}".toRequestBody("application/json; charset=utf-8".toMediaType()))
-                } else {
-                    val payload = JSONObject().put("label", devName).toString()
-                    Request.Builder()
-                        .url("$httpBase/api/codes/new")
-                        .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                }
+                val reqBuilder = Request.Builder()
+                    .url("$httpBase/api/codes/rotate")
+                    .header("Authorization", "Bearer $devSecret")
+                    .header("X-Custroll-Device-Secret", devSecret)
+                    .post("{}".toRequestBody("application/json; charset=utf-8".toMediaType()))
 
                 httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                     val body = resp.body?.string() ?: ""
@@ -448,7 +489,7 @@ My private 8-character pairing code is: $code
         refreshPending2faBanner()
         if (BridgeConfig.getHttpBaseUrl(this).isBlank()) {
             showServerNotConfiguredPrompt()
-        } else if (BridgeConfig.getToken(this).isBlank()) {
+        } else if (BridgeConfig.getDeviceSecret(this).isBlank() || BridgeConfig.getToken(this).isBlank()) {
             requestNewCodeFromServer()
         } else {
             updatePromptBox(BridgeConfig.getToken(this))
@@ -535,8 +576,13 @@ My private 8-character pairing code is: $code
         connectToggleBtn.setTextColor(Color.WHITE)
         connectToggleBtn.iconTint = ColorStateList.valueOf(Color.WHITE)
 
-        statusBadge.text = BridgeConfig.connectionStatus
+        val controlling = running && BridgeConfig.isAgentControlling
+        statusBadge.text = if (controlling) "Agent controlling now" else BridgeConfig.connectionStatus
         when {
+            controlling -> {
+                statusBadge.backgroundTintList = ColorStateList.valueOf(DISCONNECT_RED)
+                statusBadge.setTextColor(Color.WHITE)
+            }
             BridgeConfig.connectionStatus.startsWith("Connected") -> {
                 statusBadge.backgroundTintList = ColorStateList.valueOf(colorPrimaryContainer)
                 statusBadge.setTextColor(colorOnPrimaryContainer)

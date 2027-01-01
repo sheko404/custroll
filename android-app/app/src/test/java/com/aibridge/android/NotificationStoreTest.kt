@@ -26,11 +26,11 @@ class NotificationStoreTest {
     }
 
     @Test
-    fun recordNotification_deduplicatesWithin1500ms_andFiltersCleanly() {
+    fun recordNotification_deduplicatesWithin1500ms_andRedactsOtps() {
         val first = NotificationStore.recordNotification(
             packageName = "com.whatsapp",
             title = "Alice",
-            text = "Your OTP code is 482910",
+            text = "Meeting at 3pm",
             timestampMs = 5000L,
             source = "notification_listener",
             key = "k1"
@@ -40,10 +40,23 @@ class NotificationStoreTest {
         NotificationStore.recordNotification(
             packageName = "com.whatsapp",
             title = "Alice",
-            text = "Your OTP code is 482910",
+            text = "Meeting at 3pm",
             timestampMs = 5300L,
             source = "accessibility_events"
         )
+        // OTP-like notification MUST be redacted to placeholder
+        val otpRec = NotificationStore.recordNotification(
+            packageName = "com.google.android.apps.messaging",
+            title = "Bank",
+            text = "Your OTP code is 482910",
+            timestampMs = 6500L,
+            source = "notification_listener",
+            key = "k_otp"
+        )
+        assertNotNull(otpRec)
+        assertEquals(NotificationStore.OTP_PLACEHOLDER, otpRec!!.text)
+        assertEquals(0, NotificationStore.queryNotifications(query = "482910").size)
+
         NotificationStore.recordNotification(
             packageName = "com.bank.app",
             title = "Alert",
@@ -53,15 +66,20 @@ class NotificationStoreTest {
             key = "k2"
         )
 
-        assertEquals(2, NotificationStore.queryNotifications().size)
-        val otp = NotificationStore.queryNotifications(pkgFilter = "whatsapp", query = "482910")
-        assertEquals(1, otp.size)
-        assertEquals("Alice", otp[0].title)
+        assertEquals(3, NotificationStore.queryNotifications().size)
+        val wa = NotificationStore.queryNotifications(pkgFilter = "whatsapp", query = "Meeting")
+        assertEquals(1, wa.size)
+        assertEquals("Alice", wa[0].title)
 
         // Wildcard '*' matches any notification newer than sinceMs
-        val newer = NotificationStore.queryNotifications(sinceMs = 6000L, query = "*")
+        val newer = NotificationStore.queryNotifications(sinceMs = 6800L, query = "*")
         assertEquals(1, newer.size)
         assertEquals("com.bank.app", newer[0].packageName)
+
+        // Sensitive foreground detection for password managers & credential prompts
+        org.junit.Assert.assertTrue(AccessibilityTreeParser.isSensitiveForeground("com.x8bit.bitwarden"))
+        org.junit.Assert.assertTrue(AccessibilityTreeParser.isSensitiveForeground("com.android.credentialmanager"))
+        org.junit.Assert.assertFalse(AccessibilityTreeParser.isSensitiveForeground("com.android.chrome", "News"))
     }
 
     @Test

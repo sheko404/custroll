@@ -815,6 +815,14 @@ public sealed class WindowsBridgeController : IDisposable
 
     private JsonObject CmdScreenshot(JsonElement p)
     {
+        var fgHwnd = NativeWin32.GetForegroundWindow();
+        if (fgHwnd != IntPtr.Zero)
+        {
+            var fgProc = NativeWin32.GetProcessName(fgHwnd);
+            var fgTitle = NativeWin32.GetWindowTitle(fgHwnd);
+            if (UiTreeParser.IsSensitiveWindow(fgProc, fgTitle))
+                return ErrorJson("blocked", $"Screenshots are paused while a password manager or credential prompt ({fgProc}) is in front.");
+        }
         int quality = Math.Clamp(OptInt(p, "quality", 75), 10, 100);
         int maxWidth = Math.Clamp(OptInt(p, "max_width", 1080), 160, 2160);
         double scale = OptDouble(p, "scale", 0.0);
@@ -1852,7 +1860,14 @@ public sealed class WindowsBridgeController : IDisposable
         if (string.IsNullOrEmpty(filename)) filename = "file.bin";
         if (string.IsNullOrEmpty(fetchUrl)) return ErrorJson("invalid_params", "fetch_url is required.");
 
-        using var resp = Http.GetAsync(fetchUrl).GetAwaiter().GetResult();
+        using var fetchReq = new HttpRequestMessage(HttpMethod.Get, fetchUrl);
+        var devSecret = BridgeConfig.GetDeviceSecret();
+        if (!string.IsNullOrWhiteSpace(devSecret))
+        {
+            fetchReq.Headers.TryAddWithoutValidation("Authorization", $"Bearer {devSecret}");
+            fetchReq.Headers.TryAddWithoutValidation("X-Custroll-Device-Secret", devSecret);
+        }
+        using var resp = Http.SendAsync(fetchReq).GetAwaiter().GetResult();
         if (!resp.IsSuccessStatusCode)
             return ErrorJson("download_failed", $"Failed to fetch cached file: HTTP {(int)resp.StatusCode}");
 
@@ -1926,6 +1941,12 @@ public sealed class WindowsBridgeController : IDisposable
 
         var bytes = File.ReadAllBytes(fullPath);
         using var req = new HttpRequestMessage(HttpMethod.Post, pushUrl) { Content = new ByteArrayContent(bytes) };
+        var devSecret = BridgeConfig.GetDeviceSecret();
+        if (!string.IsNullOrWhiteSpace(devSecret))
+        {
+            req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {devSecret}");
+            req.Headers.TryAddWithoutValidation("X-Custroll-Device-Secret", devSecret);
+        }
         req.Headers.TryAddWithoutValidation("X-Filename", fi.Name);
         req.Headers.TryAddWithoutValidation("X-Mime-Type", "application/octet-stream");
         using var resp = Http.SendAsync(req).GetAwaiter().GetResult();
@@ -2048,7 +2069,16 @@ public sealed class WindowsBridgeController : IDisposable
         {
             try
             {
-                using var resp = Http.GetAsync(audioUrl).GetAwaiter().GetResult();
+                using var audioReq = new HttpRequestMessage(HttpMethod.Get, audioUrl);
+                var devSecret = BridgeConfig.GetDeviceSecret();
+                var httpBase = BridgeConfig.GetHttpBaseUrl();
+                if (!string.IsNullOrWhiteSpace(devSecret) && !string.IsNullOrWhiteSpace(httpBase) &&
+                    audioUrl.StartsWith(httpBase, StringComparison.OrdinalIgnoreCase))
+                {
+                    audioReq.Headers.TryAddWithoutValidation("Authorization", $"Bearer {devSecret}");
+                    audioReq.Headers.TryAddWithoutValidation("X-Custroll-Device-Secret", devSecret);
+                }
+                using var resp = Http.SendAsync(audioReq).GetAwaiter().GetResult();
                 if (!resp.IsSuccessStatusCode)
                 {
                     if (string.IsNullOrEmpty(message))

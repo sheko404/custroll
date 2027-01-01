@@ -1,11 +1,17 @@
 """
-8-character alphanumeric pairing code manager and per-request owner context.
-Each 8-char code (e.g. K7M9P2X4) strictly isolates its connected Android device(s)
-across WebSocket, REST API, Web UI, and MCP.
+Credential & pairing manager for Custroll:
+- Agent pairing codes: 8-character alphanumeric codes (e.g. K7M9P2X4) strictly isolating
+  connected devices across REST API, Web UI, and MCP.
+- Device credentials: long random 256-bit secrets (`cdev_...`) generated at pair time,
+  stored hashed (SHA-256) in the server device record and held privately on the device.
+  Only the device credential may connect to /ws/device, manage 2FA settings/challenges,
+  or mint/rotate agent codes.
 """
 from __future__ import annotations
 
 import contextvars
+import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -13,9 +19,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-# Unambiguous uppercase letters + digits (32 chars -> 32^8 = 1.09 trillion combinations)
+# Unambiguous uppercase letters + digits (31 chars -> 31^8 = 852,891,037,441 combinations)
 ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 CODE_LENGTH = 8
+DEVICE_SECRET_PREFIX = "cdev_"
+PAIRING_SECRET_PREFIX = "cpair_"
+WS_TICKET_PREFIX = "cwt_"
+WS_TICKET_TTL_SECONDS = 30
 
 CODES_FILE = Path(__file__).parent / "codes.json"
 
@@ -24,9 +34,13 @@ current_owner_code: contextvars.ContextVar[str] = contextvars.ContextVar(
     "current_owner_code", default=""
 )
 
-# Simple in-memory rate limiter for failed auth attempts per client IP
+# In-memory rate limiter for failed auth attempts per client IP + per-code lockout
 _failed_attempts: dict[str, list[float]] = {}
+_code_failures: dict[str, list[float]] = {}
+_code_lockouts: dict[str, float] = {}
 MAX_FAILS_PER_MIN = 25
+MAX_CODE_FAILS_LOCKOUT = max(3, int(os.getenv("CUSTROLL_CODE_LOCKOUT_FAILS", "10")))
+CODE_LOCKOUT_SECONDS = max(10, int(os.getenv("CUSTROLL_CODE_LOCKOUT_SECONDS", "300")))
 
 
 def normalize_code(raw: str) -> str:
@@ -37,10 +51,25 @@ def generate_code() -> str:
     return "".join(secrets.choice(ALPHABET) for _ in range(CODE_LENGTH))
 
 
+def generate_device_secret() -> str:
+    return f"{DEVICE_SECRET_PREFIX}{secrets.token_urlsafe(32)}"
+
+
+def generate_pairing_secret() -> str:
+    return f"{PAIRING_SECRET_PREFIX}{secrets.token_urlsafe(24)}"
+
+
+def hash_secret(raw_secret: str) -> str:
+    return hashlib.sha256(raw_secret.encode("utf-8")).hexdigest()
+
+
 class CodeStore:
     def __init__(self, path: Path = CODES_FILE) -> None:
         self.path = path
         self._codes: dict[str, dict[str, Any]] = {}
+        self._devices: dict[str, dict[str, Any]] = {}  # device_id -> {owner_code, secret_hash, label, created_at}
+        self._ws_tickets: dict[str, dict[str, Any]] = {}  # ticket -> {device_id, owner_code, label, expires_at}
+        self._pairing_secret: str = ""
         self._load()
 
     def _load(self) -> None:
@@ -48,29 +77,144 @@ class CodeStore:
             try:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
-                    self._codes = data
+                    if "_codes" in data or "_devices" in data:
+                        self._codes = dict(data.get("_codes", {}))
+                        self._devices = dict(data.get("_devices", {}))
+                        self._pairing_secret = str(data.get("_pairing_secret", "") or "")
+                    else:
+                        # Legacy flat format: {CODE: {label, created_at}}
+                        self._codes = {
+                            k: v for k, v in data.items()
+                            if isinstance(v, dict) and not k.startswith("_")
+                        }
             except Exception:
                 self._codes = {}
+                self._devices = {}
+                self._pairing_secret = ""
+
+        env_pairing = (os.getenv("CUSTROLL_PAIRING_SECRET") or "").strip()
+        if env_pairing:
+            self._pairing_secret = env_pairing
+        elif not self._pairing_secret:
+            self._pairing_secret = generate_pairing_secret()
+            self._save()
+
         if not self._codes:
-            # Create an initial default 8-char code on first run
             self.create_code(label="default")
 
     def _save(self) -> None:
+        payload = {
+            "_pairing_secret": self._pairing_secret,
+            "_codes": self._codes,
+            "_devices": self._devices,
+        }
         tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(self._codes, indent=2), encoding="utf-8")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
         os.replace(tmp, self.path)
 
-    def create_code(self, label: str = "") -> str:
-        for _ in range(20):
+    def get_pairing_secret(self) -> str:
+        env_pairing = (os.getenv("CUSTROLL_PAIRING_SECRET") or "").strip()
+        return env_pairing or self._pairing_secret
+
+    def verify_pairing_secret(self, raw_secret: str) -> bool:
+        provided = (raw_secret or "").strip()
+        expected = self.get_pairing_secret()
+        if not provided or not expected:
+            return False
+        return hmac.compare_digest(provided, expected)
+
+    def _mint_unique_code(self) -> str:
+        for _ in range(30):
             code = generate_code()
             if code not in self._codes:
-                self._codes[code] = {
-                    "label": label or f"user-{code[:4]}",
-                    "created_at": int(time.time()),
-                }
-                self._save()
                 return code
         raise RuntimeError("Failed to generate unique code")
+
+    def create_code(self, label: str = "", device_id: str | None = None) -> str:
+        code = self._mint_unique_code()
+        entry: dict[str, Any] = {
+            "label": label or f"user-{code[:4]}",
+            "created_at": int(time.time()),
+        }
+        if device_id:
+            entry["device_id"] = device_id
+        self._codes[code] = entry
+        self._save()
+        return code
+
+    def pair_device(self, label: str = "", device_id: str | None = None) -> dict[str, str]:
+        """Pair a new device: mint a long random device_secret and an isolated 8-char agent code."""
+        dev_id = (device_id or "").strip() or f"dev-{secrets.token_hex(6)}"
+        code = self._mint_unique_code()
+        device_secret = generate_device_secret()
+        now = int(time.time())
+        clean_label = (label or "").strip() or f"device-{code[:4]}"
+        self._codes[code] = {
+            "label": clean_label,
+            "device_id": dev_id,
+            "created_at": now,
+        }
+        self._devices[dev_id] = {
+            "device_id": dev_id,
+            "owner_code": code,
+            "secret_hash": hash_secret(device_secret),
+            "label": clean_label,
+            "created_at": now,
+        }
+        self._save()
+        return {
+            "code": code,
+            "device_secret": device_secret,
+            "device_id": dev_id,
+            "label": clean_label,
+        }
+
+    def verify_device_secret(self, raw_secret: str) -> dict[str, Any] | None:
+        """Verify a device credential (never accepts an 8-char agent code)."""
+        secret = (raw_secret or "").strip()
+        if not secret or not secret.startswith(DEVICE_SECRET_PREFIX):
+            return None
+        candidate_hash = hash_secret(secret)
+        matched: dict[str, Any] | None = None
+        for dev in self._devices.values():
+            stored_hash = str(dev.get("secret_hash", ""))
+            if stored_hash and hmac.compare_digest(candidate_hash, stored_hash):
+                matched = dev
+        if matched is None:
+            return None
+        owner_code = str(matched.get("owner_code", ""))
+        if owner_code not in self._codes:
+            return None
+        return {
+            "device_id": str(matched["device_id"]),
+            "owner_code": owner_code,
+            "label": str(matched.get("label", "")),
+        }
+
+    def mint_code_for_device(self, device_id: str, label: str = "") -> tuple[str, str]:
+        """Issue a fresh agent code for an already-paired device and revoke its prior code."""
+        dev = self._devices.get(device_id)
+        if dev is None:
+            raise KeyError(f"Unknown device '{device_id}'")
+        old_code = str(dev.get("owner_code", ""))
+        new_label = (label or "").strip() or str(dev.get("label", ""))
+        new_code = self._mint_unique_code()
+        self._codes[new_code] = {
+            "label": new_label or f"device-{new_code[:4]}",
+            "device_id": device_id,
+            "created_at": int(time.time()),
+        }
+        if old_code and old_code in self._codes:
+            del self._codes[old_code]
+        dev["owner_code"] = new_code
+        if new_label:
+            dev["label"] = new_label
+        self._save()
+        return old_code, new_code
 
     def ensure_code(self, raw_code: str, label: str = "") -> str:
         code = normalize_code(raw_code)
@@ -83,7 +227,10 @@ class CodeStore:
         return code
 
     def is_valid(self, raw_code: str) -> str | None:
-        code = normalize_code(raw_code)
+        raw = (raw_code or "").strip()
+        if raw.startswith(DEVICE_SECRET_PREFIX) or raw.startswith(PAIRING_SECRET_PREFIX):
+            return None
+        code = normalize_code(raw)
         if len(code) != CODE_LENGTH:
             return None
         if code in self._codes:
@@ -97,6 +244,44 @@ class CodeStore:
             self._save()
             return True
         return False
+
+    def issue_ws_ticket(self, device_id: str, ttl_seconds: int = WS_TICKET_TTL_SECONDS) -> dict[str, Any]:
+        """Issue a short-lived, single-use WebSocket ticket for an authenticated device."""
+        now = time.time()
+        # Prune expired tickets
+        for t in [k for k, v in self._ws_tickets.items() if float(v.get("expires_at", 0)) <= now]:
+            self._ws_tickets.pop(t, None)
+        dev = self._devices.get(device_id)
+        if dev is None:
+            raise KeyError(f"Unknown device '{device_id}'")
+        ticket = f"{WS_TICKET_PREFIX}{secrets.token_urlsafe(32)}"
+        ttl = max(5, min(120, int(ttl_seconds)))
+        self._ws_tickets[ticket] = {
+            "device_id": str(dev["device_id"]),
+            "owner_code": str(dev["owner_code"]),
+            "label": str(dev.get("label", "")),
+            "expires_at": now + ttl,
+        }
+        return {"ticket": ticket, "expires_in": ttl}
+
+    def consume_ws_ticket(self, raw_ticket: str) -> dict[str, Any] | None:
+        """Atomically consume a single-use WebSocket ticket (cannot be replayed)."""
+        ticket = (raw_ticket or "").strip()
+        if not ticket or not ticket.startswith(WS_TICKET_PREFIX):
+            return None
+        rec = self._ws_tickets.pop(ticket, None)
+        if rec is None:
+            return None
+        if float(rec.get("expires_at", 0)) <= time.time():
+            return None
+        owner_code = str(rec.get("owner_code", ""))
+        if owner_code not in self._codes:
+            return None
+        return {
+            "device_id": str(rec["device_id"]),
+            "owner_code": owner_code,
+            "label": str(rec.get("label", "")),
+        }
 
     def list_codes(self) -> dict[str, dict[str, Any]]:
         return dict(self._codes)
@@ -117,6 +302,54 @@ def record_failed_attempt(client_ip: str) -> None:
     recent = [t for t in _failed_attempts.get(client_ip, []) if now - t < 60.0]
     recent.append(now)
     _failed_attempts[client_ip] = recent
+
+
+def _lockout_key(raw_key: str) -> str:
+    clean = (raw_key or "").strip()
+    if not clean:
+        return ""
+    return hashlib.sha256(clean.upper().encode("utf-8")).hexdigest()[:24]
+
+
+def get_code_lockout_remaining(raw_key: str) -> float:
+    key = _lockout_key(raw_key)
+    if not key:
+        return 0.0
+    until = _code_lockouts.get(key, 0.0)
+    rem = until - time.time()
+    if rem <= 0:
+        _code_lockouts.pop(key, None)
+        return 0.0
+    return rem
+
+
+def record_code_failure(
+    raw_key: str,
+    max_fails: int | None = None,
+    lockout_seconds: int | None = None,
+) -> float:
+    """Record a failed attempt targeting a specific code/credential; returns lockout remaining seconds."""
+    key = _lockout_key(raw_key)
+    if not key:
+        return 0.0
+    now = time.time()
+    window = [t for t in _code_failures.get(key, []) if now - t < 300.0]
+    window.append(now)
+    _code_failures[key] = window
+    limit = MAX_CODE_FAILS_LOCKOUT if max_fails is None else max(1, int(max_fails))
+    duration = CODE_LOCKOUT_SECONDS if lockout_seconds is None else max(1, int(lockout_seconds))
+    if len(window) >= limit:
+        _code_lockouts[key] = now + duration
+        _code_failures.pop(key, None)
+        return float(duration)
+    return 0.0
+
+
+def clear_code_failures(raw_key: str) -> None:
+    key = _lockout_key(raw_key)
+    if key:
+        _code_failures.pop(key, None)
+        _code_lockouts.pop(key, None)
 
 
 code_store = CodeStore()

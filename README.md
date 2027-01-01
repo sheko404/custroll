@@ -86,7 +86,7 @@ No private third-party server is hardcoded anywhere in Custroll. You host your o
 
 ### 9. Three Ways for AI Agents to Connect
 - **Streamable HTTP MCP Server (`/mcp/`)**: Exposes 36 MCP tools covering screen observation, finding, clicking, tapping, typing, clipboard, gestures, waits, batching, app launching, notifications/toasts, two-way file relay, and incoming voice calls (compatible with Claude, Cursor, Hermes, OpenClaw, and any Streamable HTTP MCP client).
-- **Full REST API (`/api/*`) + Self-Documenting Guide (`/agent-guide`)**: Every capability is accessible over standard HTTP/JSON with `Authorization: Bearer <CODE>` (or `?code=<CODE>`), consistent HTTP error codes (`409` stale/ambiguous/busy, `422` rejected/invalid, `403` denied/blocked, `503`/`504` unavailable/timeout), and a plain-text `/agent-guide` endpoint agents can read directly.
+- **Full REST API (`/api/*`) + Self-Documenting Guide (`/agent-guide`)**: Every capability is accessible over standard HTTP/JSON with `Authorization: Bearer <CODE>` (never in URL query strings), consistent HTTP error codes (`409` stale/ambiguous/busy, `422` rejected/invalid, `403` denied/blocked, `429` rate-limited/locked, `503`/`504` unavailable/timeout), and a plain-text `/agent-guide` endpoint agents can read directly.
 - **Interactive Web Control Panel (`/control`)**: A dark, responsive browser UI listing clickable accessibility elements side-by-side with live screenshots so browser agents or humans can inspect and control a device without curl or MCP.
 
 ### 10. Android and Windows App Experience
@@ -102,10 +102,8 @@ No private third-party server is hardcoded anywhere in Custroll. You host your o
   - **Run in Background** system tray mode with tray context menu (`Open Window`, `Settings`, `Disconnect`, `Exit`) and balloon notifications for 2FA alerts, incoming calls, and app updates.
   - Built-in safe self-replacing updater that verifies the Windows PE (`MZ`) header, closes cleanly, swaps the executable, and relaunches automatically.
 - **Direct GitHub Releases Auto-Updater (Apps)**: Both Android and Windows check for and download updates directly from GitHub Releases (both silently in the background and manually via **Check for Updates** inside Settings).
-- **Automatic Periodic Server Self-Updates and Client Reconnection**:
-  - The Custroll bridge server periodically checks its Git remote (`origin/main` every 5 minutes by default, configurable via `AUTO_UPDATE_ENABLED` and `AUTO_UPDATE_INTERVAL_SECONDS` in `server/.env`).
-  - When new source commits are available, the server fast-forwards cleanly without touching untracked runtime files (`.env`, `codes.json`, `two_factor.json`), compiles all Python files via `py_compile` (rolling back automatically if a syntax or dependency error occurs), and installs updated packages whenever `requirements.txt` changes.
-  - Before restarting itself automatically (via `systemd` `Restart=always` or in-place re-exec when run standalone), the server sends a `server_restarting` control frame and WebSocket close code `1012` to every connected Android and Windows client so they reconnect automatically within 1–2 seconds once the updated server is back online.
+- **Opt-In Signed Server Self-Updates and Client Reconnection**:
+  - Automatic server self-updates are **off by default** (`AUTO_UPDATE_ENABLED=0`) for security. Operators who opt in (`AUTO_UPDATE_ENABLED=1`) get cryptographic tag verification (`git verify-tag`, `AUTO_UPDATE_REQUIRE_SIGNED_TAG=1`) by default, `py_compile` syntax validation with automatic rollback, and automatic `server_restarting` + close-code `1012` signaling so connected Android and Windows clients reconnect within 1–2 seconds.
   - Live auto-update status is exposed in `GET /health` and `GET /api/server/update/status`, and local administrators can trigger an immediate check via `POST http://127.0.0.1:8765/api/server/update/check`.
 
 ---
@@ -158,10 +156,10 @@ bash setup.sh
   - Streamable HTTP URL: `https://your-server/mcp/`
   - Header: `Authorization: Bearer YOUR_8_CHAR_CODE`
 - **REST / HTTP Agents**:
-  - Read `GET https://your-server/agent-guide?code=YOUR_8_CHAR_CODE` for the live coordinate rules and full endpoint guide.
-  - Authenticate with `Authorization: Bearer YOUR_8_CHAR_CODE`.
+  - Read `GET https://your-server/agent-guide` with `Authorization: Bearer YOUR_8_CHAR_CODE` for the live coordinate rules and full endpoint guide.
+  - Authenticate every REST request with `Authorization: Bearer YOUR_8_CHAR_CODE` (never put the code in URL query strings).
 - **Browser Control UI**:
-  - Open `https://your-server/control?code=YOUR_8_CHAR_CODE`.
+  - Open `https://your-server/control` and enter your 8-character code on the page.
 
 ---
 

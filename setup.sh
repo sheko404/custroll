@@ -110,28 +110,37 @@ step_configure_server_and_service() {
     cur_port="$(load_env_value PORT "8765")"
     cur_repo="$(load_env_value GITHUB_REPO "$GITHUB_REPO_DEFAULT")"
     cur_geoip="$(load_env_value TWO_FACTOR_GEOIP_ENABLED "1")"
-    cur_autoupd="$(load_env_value AUTO_UPDATE_ENABLED "1")"
+    cur_autoupd="$(load_env_value AUTO_UPDATE_ENABLED "0")"
     cur_autoupd_int="$(load_env_value AUTO_UPDATE_INTERVAL_SECONDS "300")"
     cur_branch="$(load_env_value AUTO_UPDATE_BRANCH "main")"
+    cur_pair_secret="$(load_env_value CUSTROLL_PAIRING_SECRET "")"
+    if [ -z "$cur_pair_secret" ]; then
+        cur_pair_secret="cpair_$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+    fi
 
-    local pub_url host port gh_repo geoip autoupd autoupd_int branch
+    local pub_url host port gh_repo geoip autoupd autoupd_int branch pair_secret
     pub_url="$(prompt_default "Public server URL (e.g. https://bridge.yourdomain.com)" "$cur_url")"
     pub_url="${pub_url%/}"
     host="$(prompt_default "Internal listen host (use 127.0.0.1 behind Nginx)" "$cur_host")"
     port="$(prompt_default "Internal listen port" "$cur_port")"
     gh_repo="$(prompt_default "GitHub repository for app updates" "$cur_repo")"
     geoip="$(prompt_default "Enable GeoIP city lookup for 2FA alerts (1=yes, 0=no)" "$cur_geoip")"
-    autoupd="$(prompt_default "Enable automatic periodic server self-updates from Git (1=yes, 0=no)" "$cur_autoupd")"
+    autoupd="$(prompt_default "Enable opt-in automatic server self-updates (0=off [recommended], 1=on)" "$cur_autoupd")"
     autoupd_int="$(prompt_default "Server auto-update check interval in seconds" "$cur_autoupd_int")"
     branch="$(prompt_default "Git branch to track for server auto-updates" "$cur_branch")"
+    pair_secret="$(prompt_default "Server pairing secret for enrolling devices (keep private)" "$cur_pair_secret")"
 
     cat > "$ENV_FILE" <<EOF
 PUBLIC_BASE_URL=${pub_url}
 HOST=${host}
 PORT=${port}
 GITHUB_REPO=${gh_repo}
+CUSTROLL_PAIRING_SECRET=${pair_secret}
 TWO_FACTOR_GEOIP_ENABLED=${geoip}
+TWO_FACTOR_ALLOW_ALWAYS_TTL_SECONDS=2592000
 AUTO_UPDATE_ENABLED=${autoupd}
+AUTO_UPDATE_REQUIRE_SIGNED_TAG=1
+AUTO_UPDATE_TAG_PATTERN=v*
 AUTO_UPDATE_INTERVAL_SECONDS=${autoupd_int}
 AUTO_UPDATE_REMOTE=origin
 AUTO_UPDATE_BRANCH=${branch}

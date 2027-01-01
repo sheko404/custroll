@@ -20,8 +20,30 @@ data class CapturedNotice(
  * Zero Android framework dependencies so it can be thoroughly unit-tested on JVM.
  */
 object NotificationStore {
+    const val OTP_PLACEHOLDER = "[OTP_REDACTED]"
     private const val MAX_NOTIFICATIONS = 100
     private const val MAX_TOASTS = 50
+
+    private val OTP_KEYWORD_REGEX = Regex(
+        "(?i)\\b(otp|one[-\\s]?time|verification\\s+code|verify\\s+code|security\\s+code|login\\s+code|sign[-\\s]?in\\s+code|passcode|auth(?:entication)?\\s+code|2fa|mfa|confirm(?:ation)?\\s+code|pin\\s+code|secret\\s+code)\\b|رمز\\s*التحقق|كود\\s*التحقق|رمز\\s*التأكيد"
+    )
+    private val OTP_DIGITS_REGEX = Regex("\\b\\d{4,8}\\b|\\b\\d{3}[\\s-]\\d{3}\\b")
+    private val AUTH_APP_PACKAGES = listOf("authenticator", "authy", "duo", "aegis", "andotp", "okta")
+
+    fun isOtpLike(packageName: String, text: String): Boolean {
+        val t = text.trim()
+        if (t.isEmpty()) return false
+        val hasDigits = OTP_DIGITS_REGEX.containsMatchIn(t)
+        if (!hasDigits) return false
+        if (OTP_KEYWORD_REGEX.containsMatchIn(t)) return true
+        val p = packageName.trim().lowercase()
+        return AUTH_APP_PACKAGES.any { p.contains(it) }
+    }
+
+    fun redactOtpText(packageName: String, text: String, contextText: String = ""): String {
+        val combined = if (contextText.isNotEmpty()) "$contextText $text" else text
+        return if (isOtpLike(packageName, combined)) OTP_PLACEHOLDER else text
+    }
 
     private val idSeq = AtomicLong(0L)
     private val lock = Any()
@@ -33,7 +55,7 @@ object NotificationStore {
         text: String,
         timestampMs: Long = System.currentTimeMillis()
     ): CapturedNotice? {
-        val cleaned = text.trim()
+        val cleaned = redactOtpText(packageName, text.trim())
         if (cleaned.isEmpty()) return null
         val rec = CapturedNotice(
             id = idSeq.incrementAndGet(),
@@ -61,10 +83,14 @@ object NotificationStore {
         key: String = "",
         ongoing: Boolean = false
     ): CapturedNotice? {
-        val cleanTitle = title.trim()
-        val cleanText = text.trim()
-        val cleanSub = subText.trim()
-        if (cleanTitle.isEmpty() && cleanText.isEmpty() && cleanSub.isEmpty()) return null
+        val rawTitle = title.trim()
+        val rawText = text.trim()
+        val rawSub = subText.trim()
+        if (rawTitle.isEmpty() && rawText.isEmpty() && rawSub.isEmpty()) return null
+        val combined = "$rawTitle $rawText $rawSub"
+        val cleanTitle = if (isOtpLike(packageName, rawTitle)) OTP_PLACEHOLDER else rawTitle
+        val cleanText = redactOtpText(packageName, rawText, combined)
+        val cleanSub = redactOtpText(packageName, rawSub, combined)
         val rec = CapturedNotice(
             id = idSeq.incrementAndGet(),
             kind = "notification",

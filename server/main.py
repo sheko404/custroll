@@ -27,10 +27,14 @@ from pydantic import BaseModel, Field
 
 from auth import (
     check_rate_limit,
+    clear_code_failures,
     code_store,
     current_owner_code,
+    get_code_lockout_remaining,
+    record_code_failure,
     record_failed_attempt,
 )
+from audit_log import audit_log
 from call_scheduler import call_scheduler, parse_schedule_delay
 from device_hub import hub
 from file_cache import file_cache
@@ -45,6 +49,7 @@ from two_factor import (
 
 load_dotenv()
 
+APP_VERSION = "4.0.0"
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "http://localhost:8765").rstrip("/")
 GITHUB_REPO = os.getenv("GITHUB_REPO", "sheko404/custroll").strip()
 STATIC_DIR = Path(__file__).parent / "static"
@@ -71,16 +76,62 @@ def _public_base_url(request: Request) -> str:
 
 
 def _extract_code(request: Request) -> str:
+    """Extract the 8-char agent code strictly from HTTP headers (never query strings)."""
     auth = request.headers.get("authorization", "")
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
     api_key = request.headers.get("x-api-key", "").strip()
     if api_key:
         return api_key
-    code_q = request.query_params.get("code", "").strip()
-    if code_q:
-        return code_q
-    return request.query_params.get("token", "").strip()
+    return ""
+
+
+def _extract_device_secret(request: Request) -> str:
+    dev_hdr = request.headers.get("x-custroll-device-secret", "").strip()
+    if dev_hdr:
+        return dev_hdr
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return ""
+
+
+def _extract_pairing_secret(request: Request) -> str:
+    pair_hdr = request.headers.get("x-custroll-pairing-secret", "").strip()
+    if pair_hdr:
+        return pair_hdr
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return ""
+
+
+def _ws_client_ip(websocket: WebSocket) -> str:
+    host = websocket.client.host if websocket.client else "unknown"
+    if host in ("127.0.0.1", "::1", "localhost"):
+        xff = websocket.headers.get("x-forwarded-for", "").strip()
+        if xff:
+            return xff.split(",")[0].strip()
+        xri = websocket.headers.get("x-real-ip", "").strip()
+        if xri:
+            return xri
+    return host
+
+
+def require_device_credential(request: Request) -> dict[str, Any]:
+    ip = _client_ip(request)
+    if not check_rate_limit(ip):
+        raise HTTPException(status_code=429, detail="Too many invalid credential attempts. Try again in 1 minute.")
+    raw = _extract_device_secret(request)
+    lock_rem = get_code_lockout_remaining(raw)
+    if lock_rem > 0:
+        raise HTTPException(status_code=429, detail=f"Credential temporarily locked due to failed attempts. Retry in {int(lock_rem)}s.")
+    dev = code_store.verify_device_secret(raw)
+    if not dev:
+        record_failed_attempt(ip)
+        record_code_failure(raw)
+        raise HTTPException(status_code=401, detail="Invalid or missing device credential")
+    return dev
 
 
 def require_code_only(request: Request) -> str:
@@ -88,9 +139,13 @@ def require_code_only(request: Request) -> str:
     if not check_rate_limit(ip):
         raise HTTPException(status_code=429, detail="Too many invalid code attempts. Try again in 1 minute.")
     raw = _extract_code(request)
+    lock_rem = get_code_lockout_remaining(raw)
+    if lock_rem > 0:
+        raise HTTPException(status_code=429, detail=f"Code temporarily locked due to repeated failures. Retry in {int(lock_rem)}s.")
     valid = code_store.is_valid(raw)
     if not valid:
         record_failed_attempt(ip)
+        record_code_failure(raw)
         raise HTTPException(status_code=401, detail="Invalid or missing 8-character pairing code")
     return valid
 
@@ -112,19 +167,61 @@ async def _extract_target_device_id(request: Request) -> str | None:
     return None
 
 
+def _extract_agent_name(request: Request) -> str:
+    return (
+        request.headers.get("x-custroll-agent-name")
+        or request.headers.get("x-agent-name")
+        or ""
+    ).strip()
+
+
 async def _enforce_2fa(request: Request, owner_code: str, device_id: str | None = None) -> None:
     target_device = device_id if device_id is not None else await _extract_target_device_id(request)
+    resolved_dev = target_device or ""
+    if not resolved_dev:
+        try:
+            resolved_dev = hub.resolve_device(owner_code=owner_code, device_id=None).device_id
+        except Exception:
+            resolved_dev = "offline"
+    client_ip = _client_ip(request)
+    agent_name = _extract_agent_name(request)
+    endpoint = f"{request.method} {request.url.path}"
     try:
         ver = await two_factor_manager.verify_access(
             hub_instance=hub,
             owner_code=owner_code,
-            client_ip=_client_ip(request),
+            client_ip=client_ip,
             user_agent=request.headers.get("user-agent", ""),
-            endpoint=f"{request.method} {request.url.path}",
+            agent_name=agent_name,
+            endpoint=endpoint,
+            method=request.method,
+            path=request.url.path,
             device_id=target_device,
         )
+        decision = str(ver.get("reason", "allowed"))
         request.state.two_factor_grant = ver.get("grant")
+        request.state.two_factor_decision = decision
+        audit_log.append(
+            owner_code=owner_code,
+            device_id=resolved_dev,
+            client_ip=client_ip,
+            agent_name=agent_name,
+            endpoint=endpoint,
+            two_factor_decision=decision,
+            status_code=200,
+        )
     except TwoFactorError as exc:
+        if exc.code == "2fa_denied":
+            record_code_failure(owner_code)
+        audit_log.append(
+            owner_code=owner_code,
+            device_id=resolved_dev,
+            client_ip=client_ip,
+            agent_name=agent_name,
+            endpoint=endpoint,
+            two_factor_decision=exc.code,
+            status_code=exc.status_code,
+        )
         raise HTTPException(
             status_code=exc.status_code,
             detail={"code": exc.code, "message": exc.message},
@@ -151,7 +248,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Custroll — Android AI Bridge",
     description="Bridge server connecting AI agents (REST, Web UI, and MCP) to Android 11+ Accessibility Service clients with G1-G7 reliability guarantees and 8-character per-user code isolation.",
-    version="3.7.0",
+    version=APP_VERSION,
     lifespan=lifespan,
 )
 
@@ -188,24 +285,54 @@ async def mcp_auth_middleware(request: Request, call_next):
         if not check_rate_limit(ip):
             return JSONResponse(status_code=429, content={"detail": "Too many invalid attempts"})
         raw = _extract_code(request)
+        lock_rem = get_code_lockout_remaining(raw)
+        if lock_rem > 0:
+            return JSONResponse(status_code=429, content={"detail": f"Code temporarily locked. Retry in {int(lock_rem)}s."})
         valid = code_store.is_valid(raw)
         if not valid:
             record_failed_attempt(ip)
+            record_code_failure(raw)
             return JSONResponse(
                 status_code=401,
                 content={"detail": "Invalid or missing 8-character pairing code for /mcp"},
             )
+        mcp_dev = (request.query_params.get("device_id") or "").strip() or None
+        mcp_agent = _extract_agent_name(request)
+        mcp_endpoint = f"MCP {request.method} {request.url.path}"
         try:
             ver = await two_factor_manager.verify_access(
                 hub_instance=hub,
                 owner_code=valid,
                 client_ip=ip,
                 user_agent=request.headers.get("user-agent", ""),
-                endpoint=f"MCP {request.method} {request.url.path}",
-                device_id=(request.query_params.get("device_id") or "").strip() or None,
+                agent_name=mcp_agent,
+                endpoint=mcp_endpoint,
+                method=request.method,
+                path=request.url.path,
+                device_id=mcp_dev,
             )
+            decision = str(ver.get("reason", "allowed"))
             request.state.two_factor_grant = ver.get("grant")
+            request.state.two_factor_decision = decision
+            audit_log.append(
+                owner_code=valid,
+                device_id=mcp_dev or "mcp",
+                client_ip=ip,
+                agent_name=mcp_agent,
+                endpoint=mcp_endpoint,
+                two_factor_decision=decision,
+                status_code=200,
+            )
         except TwoFactorError as exc:
+            audit_log.append(
+                owner_code=valid,
+                device_id=mcp_dev or "mcp",
+                client_ip=ip,
+                agent_name=mcp_agent,
+                endpoint=mcp_endpoint,
+                two_factor_decision=exc.code,
+                status_code=exc.status_code,
+            )
             return JSONResponse(
                 status_code=exc.status_code,
                 content={"detail": exc.message, "code": exc.code},
@@ -243,32 +370,51 @@ app.mount("/mcp", mcp.streamable_http_app())
 # ---------------------------------------------------------------------------
 # WebSocket endpoint for Android client(s)
 # ---------------------------------------------------------------------------
+@app.post("/api/ws/ticket")
+async def api_issue_ws_ticket(device: dict[str, Any] = Depends(require_device_credential)):
+    """Issue a short-lived (30s), single-use ticket for connecting to /ws/device without secrets in query strings."""
+    return code_store.issue_ws_ticket(device["device_id"])
+
+
 @app.websocket("/ws/device")
 async def ws_device(
     websocket: WebSocket,
-    device_id: str = Query(default="default-android"),
     device_name: str = Query(default="Android Device"),
-    token: str = Query(default=""),
-    code: str = Query(default=""),
+    ticket: str = Query(default=""),
 ):
-    header_auth = websocket.headers.get("authorization", "")
-    if header_auth.lower().startswith("bearer "):
-        provided = header_auth[7:].strip()
-    elif code.strip():
-        provided = code.strip()
-    else:
-        provided = token.strip()
-
-    owner_code = code_store.is_valid(provided)
-    if not owner_code:
-        await websocket.close(code=4001, reason="Invalid 8-character pairing code")
+    ip = _ws_client_ip(websocket)
+    if not check_rate_limit(ip):
+        await websocket.close(code=4029, reason="Too many failed authentication attempts")
         return
+
+    dev_rec = None
+    if ticket.strip():
+        dev_rec = code_store.consume_ws_ticket(ticket.strip())
+    else:
+        header_dev = websocket.headers.get("x-custroll-device-secret", "").strip()
+        header_auth = websocket.headers.get("authorization", "")
+        provided = header_dev or (header_auth[7:].strip() if header_auth.lower().startswith("bearer ") else "")
+        lock_rem = get_code_lockout_remaining(provided)
+        if lock_rem > 0:
+            await websocket.close(code=4029, reason="Credential temporarily locked")
+            return
+        dev_rec = code_store.verify_device_secret(provided)
+        if not dev_rec:
+            record_code_failure(provided)
+
+    if not dev_rec:
+        record_failed_attempt(ip)
+        await websocket.close(code=4001, reason="Invalid or missing device credential / ticket")
+        return
+
+    owner_code = dev_rec["owner_code"]
+    bound_device_id = dev_rec["device_id"]
 
     await websocket.accept()
     session = await hub.register(
         owner_code=owner_code,
-        device_id=device_id,
-        device_name=device_name,
+        device_id=bound_device_id,
+        device_name=device_name or dev_rec.get("label") or bound_device_id,
         websocket=websocket,
     )
     try:
@@ -284,53 +430,85 @@ async def ws_device(
     except Exception:
         pass
     finally:
-        await hub.unregister(owner_code, device_id, websocket)
+        await hub.unregister(owner_code, bound_device_id, websocket)
 
 
 # ---------------------------------------------------------------------------
-# Pairing Code Generation, Rotation, Health, Version, APK Download, Web UI
+# Device Pairing, Agent Code Generation/Rotation, 2FA (Device-Only), Health
 # ---------------------------------------------------------------------------
+class PairDeviceReq(BaseModel):
+    label: str = ""
+    device_id: str = ""
+
+
 class NewCodeReq(BaseModel):
     label: str = ""
 
 
-@app.post("/api/codes/new")
-async def api_new_code(req: NewCodeReq | None = None):
-    """Generate a new isolated 8-character alphanumeric pairing code for a phone + AI agent."""
+@app.post("/api/devices/pair")
+async def api_pair_device(request: Request, req: PairDeviceReq | None = None):
+    """Pair a new device using the server pairing secret. Returns a long random device_secret and 8-char agent code."""
+    ip = _client_ip(request)
+    if not check_rate_limit(ip):
+        raise HTTPException(status_code=429, detail="Too many invalid pairing attempts. Try again in 1 minute.")
+    provided = _extract_pairing_secret(request)
+    if not code_store.verify_pairing_secret(provided):
+        record_failed_attempt(ip)
+        raise HTTPException(status_code=401, detail="Invalid or missing server pairing secret")
     label = req.label if req else ""
-    new_code = code_store.create_code(label=label)
+    device_id = req.device_id if req else ""
+    paired = code_store.pair_device(label=label, device_id=device_id)
+    # Enable 2FA by default on newly paired devices
+    two_factor_manager.set_enabled(paired["code"], True, device_id=paired["device_id"])
+    return {
+        "code": paired["code"],
+        "device_secret": paired["device_secret"],
+        "device_id": paired["device_id"],
+        "web_ui_url": f"{PUBLIC_BASE_URL}/control",
+        "agent_guide_url": f"{PUBLIC_BASE_URL}/agent-guide",
+        "mcp_url": f"{PUBLIC_BASE_URL}/mcp/",
+        "note": "Keep device_secret private on this device. Give only the 8-character code to your AI agent.",
+    }
+
+
+@app.post("/api/codes/new")
+async def api_new_code(
+    req: NewCodeReq | None = None,
+    device: dict[str, Any] = Depends(require_device_credential),
+):
+    """Mint a fresh 8-character agent code for an already-paired device (requires device credential)."""
+    label = req.label if req else ""
+    old_code, new_code = code_store.mint_code_for_device(device["device_id"], label=label)
+    if old_code:
+        two_factor_manager.on_code_rotated(old_code, new_code)
+        for dev in list(hub.list_devices(old_code)):
+            try:
+                sess = hub.resolve_device(old_code, dev["device_id"])
+                await sess.websocket.close(code=4002, reason="Code rotated")
+            except Exception:
+                pass
     return {
         "code": new_code,
-        "web_ui_url": f"{PUBLIC_BASE_URL}/control?code={new_code}",
-        "agent_guide_url": f"{PUBLIC_BASE_URL}/agent-guide?code={new_code}",
+        "device_id": device["device_id"],
+        "web_ui_url": f"{PUBLIC_BASE_URL}/control",
+        "agent_guide_url": f"{PUBLIC_BASE_URL}/agent-guide",
         "mcp_url": f"{PUBLIC_BASE_URL}/mcp/",
-        "note": "Enter this 8-character code in Custroll and give it ONLY to your own AI agent. Devices are strictly isolated per code.",
+        "note": "Give only this 8-character code to your AI agent. Devices are strictly isolated per code.",
     }
 
 
 @app.post("/api/codes/rotate")
-async def api_rotate_code(request: Request, owner_code: str = Depends(require_code_only)):
-    """Create a brand-new 8-char code and immediately revoke/remove the old one."""
-    caller_dev = (request.headers.get("x-custroll-device-id") or "").strip()
-    connected_ids = {d["device_id"] for d in hub.list_devices(owner_code)}
-    is_owner_device = bool(
-        caller_dev and (caller_dev in connected_ids or two_factor_manager.is_known_device(owner_code, caller_dev))
-    )
-    if not is_owner_device:
-        await _enforce_2fa(request, owner_code)
-
-    meta = code_store.list_codes().get(owner_code, {})
-    label = meta.get("label", "")
-    new_code = code_store.create_code(label=label)
-    code_store.revoke(owner_code)
-    two_factor_manager.on_code_rotated(owner_code, new_code)
-    for dev in list(hub.list_devices(owner_code)):
+async def api_rotate_code(device: dict[str, Any] = Depends(require_device_credential)):
+    """Create a brand-new 8-char agent code and revoke the old one (requires device credential)."""
+    old_code, new_code = code_store.mint_code_for_device(device["device_id"])
+    two_factor_manager.on_code_rotated(old_code, new_code)
+    for dev in list(hub.list_devices(old_code)):
         try:
-            sess = hub.resolve_device(owner_code, dev["device_id"])
+            sess = hub.resolve_device(old_code, dev["device_id"])
             await sess.websocket.close(code=4002, reason="Code rotated")
         except Exception:
             pass
-    return {"old_code": owner_code, "code": new_code, "revoked": True}
+    return {"old_code": old_code, "code": new_code, "revoked": True}
 
 
 class TwoFactorSettingsReq(BaseModel):
@@ -348,12 +526,15 @@ class TwoFactorRespondReq(BaseModel):
 @app.get("/api/2fa/settings")
 async def api_get_2fa_settings(
     device_id: str | None = None,
-    owner_code: str = Depends(require_code_only),
+    device: dict[str, Any] = Depends(require_device_credential),
 ):
+    owner_code = device["owner_code"]
+    target_dev = device["device_id"]
     rules = two_factor_manager.list_rules(owner_code)
     return {
         "ok": True,
-        "enabled": two_factor_manager.is_enabled(owner_code, device_id),
+        "enabled": two_factor_manager.is_enabled(owner_code, target_dev),
+        "device_id": target_dev,
         "rules_count": len(rules),
         "rules": rules,
     }
@@ -362,22 +543,25 @@ async def api_get_2fa_settings(
 @app.post("/api/2fa/settings")
 async def api_set_2fa_settings(
     req: TwoFactorSettingsReq,
-    owner_code: str = Depends(require_code_only),
+    device: dict[str, Any] = Depends(require_device_credential),
 ):
-    two_factor_manager.set_enabled(owner_code, req.enabled, device_id=req.device_id)
-    hub.set_device_two_factor(owner_code, req.enabled, device_id=req.device_id)
+    owner_code = device["owner_code"]
+    target_dev = device["device_id"]
+    two_factor_manager.set_enabled(owner_code, req.enabled, device_id=target_dev)
+    hub.set_device_two_factor(owner_code, req.enabled, device_id=target_dev)
     return {
         "ok": True,
-        "enabled": two_factor_manager.is_enabled(owner_code, req.device_id),
-        "device_id": req.device_id,
+        "enabled": two_factor_manager.is_enabled(owner_code, target_dev),
+        "device_id": target_dev,
     }
 
 
 @app.post("/api/2fa/respond")
 async def api_respond_2fa(
     req: TwoFactorRespondReq,
-    owner_code: str = Depends(require_code_only),
+    device: dict[str, Any] = Depends(require_device_credential),
 ):
+    owner_code = device["owner_code"]
     res = two_factor_manager.resolve_challenge(
         owner_code=owner_code,
         challenge_id=req.challenge_id,
@@ -390,32 +574,54 @@ async def api_respond_2fa(
     return res
 
 
+@app.delete("/api/2fa/rules/{rule_key:path}")
+async def api_revoke_single_2fa_rule(
+    rule_key: str,
+    device: dict[str, Any] = Depends(require_device_credential),
+):
+    """Revoke a single saved 2FA approval rule by rule_id or client IP (device-only)."""
+    revoked = two_factor_manager.revoke_rule(device["owner_code"], rule_key)
+    if not revoked:
+        raise HTTPException(status_code=404, detail="Approval rule not found")
+    return {"ok": True, "revoked": True, "rule_key": rule_key}
+
+
 @app.post("/api/2fa/clear")
-async def api_clear_2fa_rules(owner_code: str = Depends(require_code_only)):
-    cleared = two_factor_manager.clear_rules(owner_code)
+async def api_clear_2fa_rules(device: dict[str, Any] = Depends(require_device_credential)):
+    cleared = two_factor_manager.clear_rules(device["owner_code"])
     return {"ok": True, "cleared": cleared}
 
 
 @app.get("/api/2fa/status")
-async def api_2fa_session_status(request: Request, owner_code: str = Depends(require_code)):
-    """Let an authenticated agent query its own current 2FA access mode and remaining time."""
-    grant = current_two_factor_grant.get()
-    if grant and grant.get("mode") == "timed":
-        return {"ok": True, "two_factor_access": dict(grant)}
-    ip = _client_ip(request)
-    rule = two_factor_manager.get_active_rule(owner_code, ip)
-    if rule and rule.get("mode") == "always":
-        return {"ok": True, "two_factor_access": {"mode": "always", "notice": "Permanent 2FA access granted."}}
-    if two_factor_manager.is_enabled(owner_code):
-        return {"ok": True, "two_factor_access": {"mode": "once", "notice": "One-time 2FA approval."}}
-    return {"ok": True, "two_factor_access": {"mode": "disabled", "notice": "Two-Factor Authentication is not enabled."}}
+async def api_2fa_session_status(device: dict[str, Any] = Depends(require_device_credential)):
+    """Device-only endpoint returning current 2FA state and active approval rules."""
+    owner_code = device["owner_code"]
+    target_dev = device["device_id"]
+    rules = two_factor_manager.list_rules(owner_code)
+    return {
+        "ok": True,
+        "enabled": two_factor_manager.is_enabled(owner_code, target_dev),
+        "device_id": target_dev,
+        "rules_count": len(rules),
+        "rules": rules,
+    }
+
+
+@app.get("/api/audit")
+async def api_get_audit_log(
+    limit: int = Query(default=50, ge=1, le=200),
+    device: dict[str, Any] = Depends(require_device_credential),
+):
+    """Return the last N append-only control audit entries for this paired device (device-only)."""
+    entries = audit_log.read_recent(device["owner_code"], limit=limit)
+    return {"ok": True, "count": len(entries), "entries": entries}
 
 
 @app.get("/health")
 async def health():
     return {
         "status": "ok",
-        "version": "3.7.0",
+        "version": APP_VERSION,
         "connected_devices": hub.total_connected(),
         "isolation": "per-8-char-code",
         "mcp_endpoint": "/mcp/",
@@ -461,16 +667,10 @@ def _serve_control_html() -> HTMLResponse:
 
 @app.get("/")
 async def landing_page(request: Request):
-    # Backwards compatibility: if an older copied prompt opens /?code=VALID, still load control UI.
-    raw_code = (request.query_params.get("code") or request.query_params.get("token") or "").strip()
-    valid = code_store.is_valid(raw_code) if raw_code else None
-    if valid:
-        await _enforce_2fa(request, valid)
-        return _serve_control_html()
     html_path = STATIC_DIR / "landing.html"
     html = html_path.read_text(encoding="utf-8")
-    html = html.replace("{{WINDOWS_VERSION}}", _read_version_name("windows_version.json", "3.9.5"))
-    html = html.replace("{{ANDROID_VERSION}}", _read_version_name("version.json", "3.8.3"))
+    html = html.replace("{{WINDOWS_VERSION}}", _read_version_name("windows_version.json", APP_VERSION))
+    html = html.replace("{{ANDROID_VERSION}}", _read_version_name("version.json", APP_VERSION))
     html = html.replace("{{GITHUB_REPO}}", GITHUB_REPO)
     return HTMLResponse(content=html)
 
@@ -481,12 +681,16 @@ async def hidden_control_ui(request: Request):
     if not check_rate_limit(ip):
         raise HTTPException(status_code=429, detail="Too many invalid code attempts. Try again in 1 minute.")
     raw = _extract_code(request)
-    valid = code_store.is_valid(raw) if raw else None
-    if not valid:
-        if raw:
+    if raw:
+        lock_rem = get_code_lockout_remaining(raw)
+        if lock_rem > 0:
+            raise HTTPException(status_code=429, detail=f"Code temporarily locked. Retry in {int(lock_rem)}s.")
+        valid = code_store.is_valid(raw)
+        if not valid:
             record_failed_attempt(ip)
-        raise HTTPException(status_code=404, detail="Not Found")
-    await _enforce_2fa(request, valid)
+            record_code_failure(raw)
+            raise HTTPException(status_code=401, detail="Invalid 8-character pairing code")
+        await _enforce_2fa(request, valid)
     return _serve_control_html()
 
 
@@ -500,8 +704,8 @@ async def api_version(request: Request):
         data.setdefault("apk_url", gh_apk_url)
         return data
     return {
-        "version_code": 16,
-        "version_name": "3.8.3",
+        "version_code": 17,
+        "version_name": APP_VERSION,
         "apk_url": gh_apk_url,
         "notes": "Custroll for Android — updates are delivered via GitHub Releases.",
     }
@@ -534,8 +738,8 @@ async def api_windows_version(request: Request):
         data.setdefault("exe_url", gh_exe_url)
         return data
     return {
-        "version_code": 21,
-        "version_name": "3.9.5",
+        "version_code": 22,
+        "version_name": APP_VERSION,
         "exe_url": gh_exe_url,
         "notes": "Custroll for Windows — updates are delivered via GitHub Releases.",
     }
@@ -561,11 +765,11 @@ async def agent_guide(request: Request, owner_code: str = Depends(require_code))
     base = _public_base_url(request)
     grant = current_two_factor_grant.get()
     grant_banner = f"> {grant['notice']}\n\n" if grant and grant.get("notice") else ""
-    guide = grant_banner + f"""# Custroll v3.7.0 — Agent Control Guide
+    guide = grant_banner + f"""# Custroll v{APP_VERSION} — Agent Control Guide
 
 Base URL: {base}
 Pairing Code: {owner_code}
-Auth Header: Authorization: Bearer {owner_code} (or ?code={owner_code})
+Auth Header: Authorization: Bearer {owner_code} (never pass the code in URL query strings)
 
 ## Coordinate & Node ID Semantics (IMPORTANT)
 - All coordinates (x, y) and bounds [left, top, right, bottom] are **raw device pixels**,
@@ -577,7 +781,7 @@ Auth Header: Authorization: Bearer {owner_code} (or ?code={owner_code})
 - `POST /api/type` automatically tries `ACTION_SET_TEXT` (with `text_after` read-back) -> `Clipboard + ACTION_PASTE` -> `IME key-node clicking` (for Termux/custom views) -> explicit error.
 
 ## Browser Control (No curl / API needed)
-Open: {base}/control?code={owner_code}
+Open: {base}/control (enter your 8-character code in the page input — never pass it in the URL)
 
 ## REST API Reference
 ### Observation & Discovery (G2, G7)
@@ -1418,7 +1622,7 @@ async def api_upload_file(
         mime_type=file.content_type or "application/octet-stream",
     )
     base = _public_base_url(request)
-    fetch_url = f"{base}/api/files/fetch/{cached.file_id}?code={owner_code}"
+    fetch_url = f"{base}/api/files/fetch/{cached.file_id}"
     try:
         res = await _run_device_cmd(
             owner_code,
@@ -1462,7 +1666,7 @@ async def api_upload_file_base64(
         mime_type=req.mime_type,
     )
     base = _public_base_url(request)
-    fetch_url = f"{base}/api/files/fetch/{cached.file_id}?code={owner_code}"
+    fetch_url = f"{base}/api/files/fetch/{cached.file_id}"
     try:
         res = await _run_device_cmd(
             owner_code,
@@ -1485,9 +1689,9 @@ async def api_upload_file_base64(
 
 
 @app.get("/api/files/fetch/{file_id}")
-async def api_fetch_cached_file(file_id: str, owner_code: str = Depends(require_code_only)):
-    """One-time download endpoint for the paired Android phone; deletes the file immediately on fetch."""
-    popped = file_cache.pop_for_owner(file_id, owner_code)
+async def api_fetch_cached_file(file_id: str, device: dict[str, Any] = Depends(require_device_credential)):
+    """One-time download endpoint for the paired device (authenticated via device credential header)."""
+    popped = file_cache.pop_for_owner(file_id, device["owner_code"])
     if popped is None:
         raise HTTPException(status_code=404, detail="Cached file not found or already deleted")
     item, data = popped
@@ -1518,15 +1722,15 @@ async def api_list_files(
 async def api_push_cached_file(
     transfer_id: str,
     request: Request,
-    owner_code: str = Depends(require_code_only),
+    device: dict[str, Any] = Depends(require_device_credential),
 ):
-    """One-time upload endpoint used by the paired Android phone to fulfill /api/files/pull."""
+    """One-time upload endpoint used by the paired device to fulfill /api/files/pull."""
     data = await request.body()
     if len(data) > 50 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="File too large (max 50 MB)")
     filename = request.headers.get("x-filename", "file.bin")
     mime_type = request.headers.get("x-mime-type") or request.headers.get("content-type") or "application/octet-stream"
-    item = file_cache.complete_pull(transfer_id, owner_code, filename, data, mime_type)
+    item = file_cache.complete_pull(transfer_id, device["owner_code"], filename, data, mime_type)
     if item is None:
         raise HTTPException(status_code=404, detail="Transfer slot not found or expired")
     return {"ok": True, "size_bytes": item.size_bytes}
@@ -1541,7 +1745,7 @@ async def api_pull_file(
     """Pull a file from the paired Android phone's Downloads via the auto-deleting relay cache."""
     transfer_id = file_cache.reserve_pull(owner_code)
     base = _public_base_url(request)
-    push_url = f"{base}/api/files/push/{transfer_id}?code={owner_code}"
+    push_url = f"{base}/api/files/push/{transfer_id}"
     try:
         res = await _run_device_cmd(
             owner_code,
@@ -1676,7 +1880,7 @@ async def _dispatch_agent_call(
                 mime_type=audio_mime_type or "audio/mpeg",
             )
             cached_id = cached.file_id
-            cmd_params["audio_fetch_url"] = f"{base_url}/api/files/fetch/{cached.file_id}?code={owner_code}"
+            cmd_params["audio_fetch_url"] = f"{base_url}/api/files/fetch/{cached.file_id}"
         elif audio_url.strip():
             cmd_params["audio_url"] = audio_url.strip()
 

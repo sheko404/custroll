@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+
 namespace Custroll.Windows;
 
 public sealed record CapturedNotice(
@@ -15,8 +17,34 @@ public sealed record CapturedNotice(
 
 public static class NotificationStore
 {
+    public const string OtpPlaceholder = "[OTP_REDACTED]";
     private const int MaxNotifications = 100;
     private const int MaxToasts = 50;
+
+    private static readonly Regex OtpKeywordRegex = new(
+        @"\b(otp|one[-\s]?time|verification\s+code|verify\s+code|security\s+code|login\s+code|sign[-\s]?in\s+code|passcode|auth(?:entication)?\s+code|2fa|mfa|confirm(?:ation)?\s+code|pin\s+code|secret\s+code)\b|رمز\s*التحقق|كود\s*التحقق|رمز\s*التأكيد",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex OtpDigitsRegex = new(
+        @"\b\d{4,8}\b|\b\d{3}[\s-]\d{3}\b",
+        RegexOptions.Compiled);
+    private static readonly string[] AuthAppPackages = { "authenticator", "authy", "duo", "aegis", "andotp", "okta" };
+
+    public static bool IsOtpLike(string? packageName, string? text)
+    {
+        var t = (text ?? "").Trim();
+        if (t.Length == 0 || !OtpDigitsRegex.IsMatch(t)) return false;
+        if (OtpKeywordRegex.IsMatch(t)) return true;
+        var p = (packageName ?? "").Trim().ToLowerInvariant();
+        return AuthAppPackages.Any(a => p.Contains(a, StringComparison.Ordinal));
+    }
+
+    public static string RedactOtpText(string? packageName, string? text, string? contextText = "")
+    {
+        var t = (text ?? "").Trim();
+        if (t.Length == 0) return "";
+        var combined = string.IsNullOrEmpty(contextText) ? t : $"{contextText} {t}";
+        return IsOtpLike(packageName, combined) ? OtpPlaceholder : t;
+    }
 
     private static long _idSeq;
     private static readonly object LockObj = new();
@@ -25,7 +53,7 @@ public static class NotificationStore
 
     public static CapturedNotice? RecordToast(string packageName, string text, long? timestampMs = null)
     {
-        var cleaned = (text ?? "").Trim();
+        var cleaned = RedactOtpText(packageName, text);
         if (cleaned.Length == 0) return null;
         var rec = new CapturedNotice(
             Id: Interlocked.Increment(ref _idSeq),
@@ -55,10 +83,14 @@ public static class NotificationStore
         string key = "",
         bool ongoing = false)
     {
-        var ct = (title ?? "").Trim();
-        var cx = (text ?? "").Trim();
-        var cs = (subText ?? "").Trim();
-        if (ct.Length == 0 && cx.Length == 0 && cs.Length == 0) return null;
+        var rawTitle = (title ?? "").Trim();
+        var rawText = (text ?? "").Trim();
+        var rawSub = (subText ?? "").Trim();
+        if (rawTitle.Length == 0 && rawText.Length == 0 && rawSub.Length == 0) return null;
+        var combined = $"{rawTitle} {rawText} {rawSub}";
+        var ct = IsOtpLike(packageName, rawTitle) ? OtpPlaceholder : rawTitle;
+        var cx = RedactOtpText(packageName, rawText, combined);
+        var cs = RedactOtpText(packageName, rawSub, combined);
 
         var ts = timestampMs ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var rec = new CapturedNotice(

@@ -29,17 +29,23 @@ class BridgeForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private val updateScheduler = Executors.newSingleThreadScheduledExecutor()
     private var updateTask: ScheduledFuture<*>? = null
+    private val statusListener: () -> Unit = {
+        updateForegroundNotification()
+    }
 
     override fun onCreate() {
         super.onCreate()
         createChannel()
+        BridgeConfig.addListener(statusListener)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             BridgeConfig.setWantConnected(this, false)
+            BridgeConfig.setAgentControlling(false)
             XiaomiKeepAliveHelper.cancelWatchdog(this)
             BridgeConfig.isBridgeRunning = false
+            BridgeConfig.removeListener(statusListener)
             updateTask?.cancel(false)
             wsClient?.stop()
             wsClient = null
@@ -82,6 +88,8 @@ class BridgeForegroundService : Service() {
 
     override fun onDestroy() {
         val shouldRevive = BridgeConfig.isWantConnected(this)
+        BridgeConfig.removeListener(statusListener)
+        BridgeConfig.setAgentControlling(false)
         BridgeConfig.isBridgeRunning = false
         updateTask?.cancel(false)
         updateScheduler.shutdownNow()
@@ -142,6 +150,15 @@ class BridgeForegroundService : Service() {
         mgr.createNotificationChannel(channel)
     }
 
+    private fun updateForegroundNotification() {
+        if (!BridgeConfig.isBridgeRunning) return
+        try {
+            val mgr = getSystemService(NotificationManager::class.java)
+            mgr.notify(NOTIF_ID, buildNotification())
+        } catch (_: Exception) {
+        }
+    }
+
     private fun buildNotification(): Notification {
         val openIntent = Intent(this, MainActivity::class.java)
         val pending = PendingIntent.getActivity(
@@ -159,13 +176,31 @@ class BridgeForegroundService : Service() {
             stopIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val status = BridgeConfig.connectionStatus
+        val controlling = BridgeConfig.isAgentControlling
+        val title = when {
+            controlling -> "Custroll — Agent Is Controlling Now"
+            status.startsWith("Connected", ignoreCase = true) -> "Custroll Active — Connected"
+            status.startsWith("Reconnecting", ignoreCase = true) -> "Custroll — Reconnecting"
+            status.startsWith("Connecting", ignoreCase = true) -> "Custroll — Connecting"
+            else -> "Custroll — $status"
+        }
+        val body = when {
+            controlling -> {
+                val detail = BridgeConfig.activeControlLabel.ifBlank { "Executing command" }
+                "$detail • Tap Disconnect to stop immediately"
+            }
+            status.startsWith("Connected", ignoreCase = true) -> "Connected to ${BridgeConfig.getHttpBaseUrl(this)}"
+            else -> status
+        }
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Custroll Active")
-            .setContentText("Connected to ${BridgeConfig.getServerUrl(this)}")
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setSmallIcon(if (controlling) android.R.drawable.ic_media_play else android.R.drawable.stat_sys_data_bluetooth)
             .setContentIntent(pending)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Disconnect", stopPending)
             .setOngoing(true)
+            .setOnlyAlertOnce(!controlling)
             .build()
     }
 }

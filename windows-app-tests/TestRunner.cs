@@ -107,7 +107,7 @@ internal static class TestRunner
         // ---------------------------------------------------------------------
         // 2. Unit Tests: NotificationStore
         // ---------------------------------------------------------------------
-        Run("NotificationStore: toast cap (50), notification dedup (1500ms), wildcard filtering", () =>
+        Run("NotificationStore & Secure Fields: toast cap, dedup, OTP redaction, password placeholder & vault pause", () =>
         {
             NotificationStore.ClearAll();
             for (int i = 1; i <= 60; i++)
@@ -115,12 +115,32 @@ internal static class TestRunner
             var toasts = NotificationStore.QueryToasts(limit: 50);
             Assert(toasts.Count == 50 && toasts[0].Text == "Toast #60", "toast cap");
 
-            NotificationStore.RecordNotification("whatsapp", "Alice", "OTP 482910", timestampMs: 5000L);
-            NotificationStore.RecordNotification("whatsapp", "Alice", "OTP 482910", timestampMs: 5300L);
+            NotificationStore.RecordNotification("whatsapp", "Alice", "Meeting at 3pm", timestampMs: 5000L);
+            NotificationStore.RecordNotification("whatsapp", "Alice", "Meeting at 3pm", timestampMs: 5300L);
+            var otpRec = NotificationStore.RecordNotification("sms", "Bank", "Your OTP code is 482910", timestampMs: 6500L);
+            Assert(otpRec != null && otpRec.Text == NotificationStore.OtpPlaceholder, "OTP notification must be redacted");
+            Assert(NotificationStore.QueryNotifications(query: "482910").Count == 0, "Raw OTP digits must never be stored");
             NotificationStore.RecordNotification("mail", "Alert", "Build OK", timestampMs: 7000L);
-            Assert(NotificationStore.QueryNotifications().Count == 2, "dedup");
-            Assert(NotificationStore.QueryNotifications(pkgFilter: "whatsapp", query: "482910").Count == 1, "filter");
-            Assert(NotificationStore.QueryNotifications(sinceMs: 6000L, query: "*").Count == 1, "wildcard");
+            Assert(NotificationStore.QueryNotifications().Count == 3, "dedup");
+            Assert(NotificationStore.QueryNotifications(pkgFilter: "whatsapp", query: "Meeting").Count == 1, "filter");
+            Assert(NotificationStore.QueryNotifications(sinceMs: 6800L, query: "*").Count == 1, "wildcard");
+
+            // Password field never emits plaintext value in JSON
+            var pwdNode = new IndexedNode(
+                Id: 1, Key: "app#pwd", WindowId: 1, WindowType: "application", PackageName: "app",
+                Layer: 1, Role: "Edit", Text: "SuperSecret123!", TextLength: 15, Desc: "Password",
+                Hint: "", ViewId: "pwd", Left: 0, Top: 0, Right: 100, Bottom: 30, Cx: 50, Cy: 15,
+                Clickable: true, Editable: true, Scrollable: false, MoreBelow: false, MoreAbove: false,
+                ItemCount: -1, Checked: false, Focused: true, IsPassword: true);
+            var pwdJson = pwdNode.ToJson().ToJsonString();
+            Assert(!pwdJson.Contains("SuperSecret123!"), "Password text must never be emitted");
+            Assert(pwdJson.Contains(UiTreeParser.PasswordPlaceholder), "Password placeholder must be emitted");
+
+            // Sensitive windows (password managers & credential prompts) pause tree reads
+            Assert(UiTreeParser.IsSensitiveWindow("Bitwarden", "Bitwarden"), "Bitwarden detected");
+            Assert(UiTreeParser.IsSensitiveWindow("1Password", "Unlock"), "1Password detected");
+            Assert(UiTreeParser.IsSensitiveWindow("CredentialUIBroker", "Windows Security"), "Credential prompt detected");
+            Assert(!UiTreeParser.IsSensitiveWindow("notepad", "Notes.txt"), "Normal window not paused");
         });
 
         // ---------------------------------------------------------------------
@@ -321,10 +341,32 @@ internal static class TestRunner
                             sfEmpty.Show();
                             Assert(sfEmpty.Text == "Settings", $"Expected plain Settings title, got '{sfEmpty.Text}'");
                             Assert(sfEmpty.ServerUrlTextBox.AccessibleName == "Server URL", "Settings Server URL input");
+                            Assert(sfEmpty.StopHotkeyComboBox.Items.Count >= 3, "Global Stop Hotkey presets");
+                            Assert(BridgeConfig.TryParseHotkey("Ctrl+Shift+Escape", out uint mods, out uint vk) && mods != 0 && vk != 0, "Hotkey parser works");
                             Assert(sfEmpty.TwoFactorCheckBox.Text == "Enable Two-Factor Authentication", "Settings checkbox label");
                             Assert(!sfEmpty.ClearApprovalsButton.Visible, "Clear Saved Approvals button must be hidden when 0 approvals exist");
                             Assert(sfEmpty.CheckUpdatesButton.Text == "Check for Updates", "Check for Updates button inside Settings");
+                            Assert(sfEmpty.AuditLogButton.Text == "Activity Audit Log", "Activity Audit Log button inside Settings");
                             sfEmpty.Close();
+                        }
+                        var tmpAudit = Path.Combine(Path.GetTempPath(), $"custroll_audit_test_{Guid.NewGuid():N}.jsonl");
+                        try
+                        {
+                            AuditLogManager.AppendLocal("screen", "allow_once", tmpAudit);
+                            AuditLogManager.AppendLocal("click", "rule_timed", tmpAudit);
+                            var recent = AuditLogManager.ReadLocalRecent(10, tmpAudit);
+                            Assert(recent.Count == 2 && recent[0].Endpoint == "CMD click" && recent[1].Endpoint == "CMD screen", "Local append-only audit log works");
+                        }
+                        finally
+                        {
+                            try { if (File.Exists(tmpAudit)) File.Delete(tmpAudit); } catch { }
+                        }
+                        using (var overlay = new ControlStatusOverlayForm(() => { }))
+                        {
+                            overlay.UpdateIndicator("Claude (click)", "Ctrl+Shift+Escape");
+                            overlay.Show();
+                            Assert(overlay.TopMost && overlay.Visible, "Persistent control status overlay must be visible & topmost");
+                            overlay.Close();
                         }
                         using (var sfHas = new SettingsForm(initialSavedApprovalsCount: 2))
                         {
@@ -488,9 +530,9 @@ internal static class TestRunner
             // Verify GitHub Releases URLs and version parsers
             Assert(WindowsUpdateChecker.GetGitHubVersionJsonUrl() == "https://github.com/sheko404/custroll/releases/latest/download/windows_version.json", "GitHub version json URL");
             Assert(WindowsUpdateChecker.GetGitHubDefaultExeUrl() == "https://github.com/sheko404/custroll/releases/latest/download/Custroll.exe", "GitHub exe URL");
-            Assert(WindowsUpdateChecker.CompareSemver("v3.9.6", "3.9.5") > 0, "semver greater");
-            Assert(WindowsUpdateChecker.CompareSemver("v3.9.5", "3.9.5") == 0, "semver equal");
-            Assert(WindowsUpdateChecker.CompareSemver("v3.9.4", "3.9.5") < 0, "semver older");
+            Assert(WindowsUpdateChecker.CompareSemver("v4.0.1", "4.0.0") > 0, "semver greater");
+            Assert(WindowsUpdateChecker.CompareSemver("v4.0.0", "4.0.0") == 0, "semver equal");
+            Assert(WindowsUpdateChecker.CompareSemver("v3.9.9", "4.0.0") < 0, "semver older");
 
             var newerJson = "{\"version_code\":999,\"version_name\":\"9.9.9\",\"notes\":\"Test release\"}";
             var parsedNew = WindowsUpdateChecker.ParseVersionJson(newerJson, BridgeConfig.AppVersionCode);
@@ -500,7 +542,7 @@ internal static class TestRunner
             var ghApiJson = "{\"tag_name\":\"v9.9.9\",\"body\":\"GitHub API release\",\"assets\":[{\"name\":\"Custroll.exe\",\"browser_download_url\":\"https://github.com/sheko404/custroll/releases/download/v9.9.9/Custroll.exe\"}]}";
             var parsedApi = WindowsUpdateChecker.ParseGitHubReleaseApiJson(ghApiJson, BridgeConfig.AppVersionCode, BridgeConfig.AppVersion);
             Assert(parsedApi != null && parsedApi.VersionName == "9.9.9" && parsedApi.ExeUrl.EndsWith("/Custroll.exe"), "ParseGitHubReleaseApiJson newer");
-            Assert(WindowsUpdateChecker.ParseGitHubReleaseApiJson("{\"tag_name\":\"v3.9.5\",\"assets\":[]}", BridgeConfig.AppVersionCode, BridgeConfig.AppVersion) == null, "ParseGitHubReleaseApiJson same version ignored");
+            Assert(WindowsUpdateChecker.ParseGitHubReleaseApiJson("{\"tag_name\":\"v4.0.0\",\"assets\":[]}", BridgeConfig.AppVersionCode, BridgeConfig.AppVersion) == null, "ParseGitHubReleaseApiJson same version ignored");
 
             // Verify BuildUpdaterScript replaces a target file cleanly after a running PID exits (headless, CreateNoWindow=true)
             var tmpDir = Path.Combine(Path.GetTempPath(), "custroll_upd_test_" + Guid.NewGuid().ToString("N")[..6]);

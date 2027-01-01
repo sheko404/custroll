@@ -36,6 +36,13 @@ public static class NativeWin32
     public const int OBJID_CLIENT = -4;
     public const uint SMTO_ABORTIFHUNG = 0x0002;
 
+    public const int WM_HOTKEY = 0x0312;
+    public const uint MOD_ALT = 0x0001;
+    public const uint MOD_CONTROL = 0x0002;
+    public const uint MOD_SHIFT = 0x0004;
+    public const uint MOD_WIN = 0x0008;
+    public const uint MOD_NOREPEAT = 0x4000;
+
     private static readonly IntPtr HWND_TOPMOST = new(-1);
     private const uint SWP_NOSIZE = 0x0001;
     private const uint SWP_NOMOVE = 0x0002;
@@ -137,6 +144,8 @@ public static class NativeWin32
     [DllImport("user32.dll")] private static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
     [DllImport("user32.dll")] private static extern bool CloseDesktop(IntPtr hDesktop);
     [DllImport("user32.dll")] public static extern bool FlashWindow(IntPtr hWnd, bool bInvert);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
     [DllImport("kernel32.dll")] public static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS sps);
     [DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);
     [DllImport("winmm.dll")] private static extern int waveOutGetVolume(IntPtr hwo, out uint dwVolume);
@@ -159,6 +168,19 @@ public static class NativeWin32
         if (desk == IntPtr.Zero) return true;
         CloseDesktop(desk);
         return false;
+    }
+
+    public static string GetProcessName(IntPtr hWnd)
+    {
+        if (hWnd == IntPtr.Zero) return "";
+        try
+        {
+            GetWindowThreadProcessId(hWnd, out uint pid);
+            if (pid == 0) return "";
+            using var proc = Process.GetProcessById((int)pid);
+            return proc.ProcessName ?? "";
+        }
+        catch { return ""; }
     }
 
     public static void WakeDisplay()
