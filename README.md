@@ -11,12 +11,10 @@ It combines an accessibility-first automation engine, real-time **Two-Factor Aut
 Custroll runs in three parts:
 
 1. **Self-Hosted Bridge Server (Python / FastAPI)** — Runs on your own Linux VPS or local machine. It accepts persistent WebSocket connections (`/ws/device`) from your Android and Windows devices, enforces per-code isolation and 2FA approval, relays files and scheduled calls, and exposes REST, MCP, and browser control endpoints to your AI agents.
-2. **Android Client (`custroll.apk`)** — Connects over WebSocket using Android's Accessibility Service (plus optional Notification Listener) to read merged multi-window UI trees, perform semantic clicks, typing, and complex touch gestures, answer incoming agent calls, and approve 2FA login prompts.
-3. **Windows Client (`Custroll.exe`)** — Connects over WebSocket using a native NVDA-inspired hybrid UI Automation v3 (UIA3) and MSAA (`IAccessible`) engine, runs quietly in the system tray, receives incoming agent calls, and approves 2FA login prompts.
+2. **Android Client** — Connects over WebSocket using Android's Accessibility Service (plus optional Notification Listener) to read merged multi-window UI trees, perform semantic clicks, typing, and complex touch gestures, answer incoming agent calls, and approve 2FA login prompts.
+3. **Windows Client** — Connects over WebSocket using a native NVDA-inspired hybrid UI Automation v3 (UIA3) and MSAA (`IAccessible`) engine, runs quietly in the system tray, receives incoming agent calls, and approves 2FA login prompts.
 
-No private third-party server is hardcoded anywhere in Custroll. You host your own server, enter its URL in the app, and receive app updates directly from GitHub Releases.
-
-> **Upgrading from v3.x?** See [MIGRATION.md](MIGRATION.md) for the quick 3-step guide (set `CUSTROLL_PAIRING_SECRET`, enter it in Settings, done). Legacy 8-character codes continue working for REST during the transition.
+No private third-party server is hardcoded anywhere in Custroll. You host your own server, enter its URL in the app, And your server relays the Two-way connections.
 
 ---
 
@@ -93,11 +91,10 @@ No private third-party server is hardcoded anywhere in Custroll. You host your o
 
 ### 10. Android and Windows App Experience
 - **Android (`custroll.apk`, Android 11+ / API 30+)**:
-  - Material Design 3 with Material You dynamic color theming by default, while keeping distinct green/red Connect and Disconnect button colors.
-  - Standalone `SettingsActivity` for Server URL, 2FA toggle, Clear Saved Approvals, Check for Updates, and conditional OEM background settings.
-  - Smart First-Use onboarding that checks each required permission and OEM setting before asking, hiding anything already enabled.
+  - Material Design 3 with Material You dynamic color theming by default.
+  - `SettingsActivity` for Server URL, 2FA toggle, Clear Saved Approvals, Check for Updates, and conditional OEM background settings.
+  - Smart First-Use onboarding that checks each required permission and OEM setting before asking.
   - Dedicated **Xiaomi / Redmi / POCO (MIUI / HyperOS)** keep-alive helper that checks Autostart, Battery Saver, and Background Pop-up availability/status, paired with a foreground service, partial wake lock, and AlarmManager watchdog to prevent the OS from killing the bridge.
-  - R8 code minification and resource shrinking for a compact ~1.6 MB APK.
 - **Windows (`Custroll.exe`, Windows 10/11)**:
   - Lightweight `.NET 10` single-file desktop executable with screen-reader-friendly accessible controls and clean labels.
   - Smart First-Use window (checks Windows notification state and server URL before prompting) and standalone Settings window.
@@ -113,7 +110,7 @@ No private third-party server is hardcoded anywhere in Custroll. You host your o
 
 ## Download Pre-Built Apps
 
-Download the latest installers built automatically by GitHub Actions directly from [GitHub Releases](https://github.com/sheko404/custroll/releases/latest) (pushing any `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to test, build `custroll.apk`, `Custroll.exe`, version manifests, and `SHA256SUMS.txt`, and publish the release):
+Download the latest installers from [GitHub Releases](https://github.com/sheko404/custroll/releases/latest)
 
 - **Android 11+ (`.apk`)**: [Download custroll.apk](https://github.com/sheko404/custroll/releases/latest/download/custroll.apk)
 - **Windows 10/11 (`.exe`, requires [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0))**: [Download Custroll.exe](https://github.com/sheko404/custroll/releases/latest/download/Custroll.exe)
@@ -150,7 +147,7 @@ bash setup.sh
 
 1. Install **Custroll** on your Android phone (`custroll.apk`) or launch `Custroll.exe` on Windows.
 2. On the First-Use screen (or inside **Settings**), enter your self-hosted server URL (for example, `https://bridge.yourdomain.com`).
-3. Complete any recommended permissions shown during First-Use onboarding (settings that are already active are skipped automatically).
+3. Complete any recommended permissions shown during First-Use onboarding.
 4. Tap **Connect**, then tap **Copy Prompt** and paste it into your AI agent.
 
 ### Connecting AI Agents
