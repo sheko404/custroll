@@ -1,8 +1,11 @@
 use custroll_server::auth::CodeStore;
+use custroll_server::self_updater::SYSTEMD_RESTART_EXIT_CODE;
 use custroll_server::{boot_sentinel, self_updater, AppState, APP_VERSION};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 fn resolve_server_dir(explicit: Option<PathBuf>) -> PathBuf {
     if let Some(dir) = explicit {
@@ -21,7 +24,6 @@ fn resolve_server_dir(explicit: Option<PathBuf>) -> PathBuf {
         return cwd.join("server");
     }
     if let Ok(exe) = std::env::current_exe() {
-        // target/release/custroll-server -> server/
         if let Some(p) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
             if p.join("Cargo.toml").exists() || p.join("static").exists() {
                 return p.to_path_buf();
@@ -71,7 +73,6 @@ fn handle_codes_cli(server_dir: &PathBuf, sub_args: &[String]) {
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
 
-    // Fast path for detached self-restart helper (zero external dependencies)
     if args.get(1).map(|s| s.as_str()) == Some("--internal-restarter") {
         self_updater::run_internal_restarter(&args);
     }
@@ -124,10 +125,12 @@ async fn main() {
 
     let server_dir = resolve_server_dir(cli_server_dir);
 
-    // Boot sentinel runs FIRST before loading config/state so crash-on-boot rolls back automatically
+    // Clear any prior deliberate-stop marker on fresh startup
+    boot_sentinel::clear_stop_marker(&server_dir);
+
+    // Boot sentinel runs FIRST before loading config/state so crash-on-boot rolls back safely
     let _sentinel_res = boot_sentinel::check_and_mark_boot(&server_dir);
 
-    // Load server/.env (without overriding already-set process environment variables)
     let _ = dotenvy::from_path(server_dir.join(".env"));
 
     let log_filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "custroll_server=info".to_string());
@@ -143,7 +146,7 @@ async fn main() {
         .or_else(|| std::env::var("PORT").ok().and_then(|v| v.trim().parse().ok()))
         .unwrap_or(8765);
 
-    let state = AppState::new(server_dir);
+    let state = AppState::new(server_dir.clone());
 
     let legacy_warn = state.code_store.format_legacy_upgrade_warning();
     if !legacy_warn.is_empty() {
@@ -169,12 +172,13 @@ async fn main() {
 
     let router = state.build_router();
     let shutdown_state = Arc::clone(&state);
+    let deliberate_stop = Arc::new(AtomicBool::new(false));
+    let deliberate_stop_sig = Arc::clone(&deliberate_stop);
+    let grace_started = Arc::new(tokio::sync::Notify::new());
+    let grace_started_sig = Arc::clone(&grace_started);
+    let sdir_for_sig = server_dir.clone();
 
-    let server_res = axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
+    let shutdown_future = async move {
         let ctrl_c = async {
             let _ = tokio::signal::ctrl_c().await;
         };
@@ -192,18 +196,62 @@ async fn main() {
         let updater_shutdown = shutdown_state.shutdown_notify.notified();
 
         tokio::select! {
-            _ = ctrl_c => {},
-            _ = terminate => {},
+            _ = ctrl_c => {
+                deliberate_stop_sig.store(true, Ordering::SeqCst);
+                boot_sentinel::write_stop_marker(&sdir_for_sig);
+                boot_sentinel::clear_boot_sentinel(&sdir_for_sig);
+            },
+            _ = terminate => {
+                deliberate_stop_sig.store(true, Ordering::SeqCst);
+                boot_sentinel::write_stop_marker(&sdir_for_sig);
+                boot_sentinel::clear_boot_sentinel(&sdir_for_sig);
+            },
             _ = updater_shutdown => {},
         }
-    })
-    .await;
+        grace_started_sig.notify_one();
+    };
+
+    // Bounded graceful shutdown: if idle keep-alive sockets hold axum::serve open after
+    // shutdown signal, force-exit after SHUTDOWN_GRACE_SECONDS (default 10s) so restarts
+    // never stall and leave the user with no server.
+    let grace_secs: u64 = std::env::var("SHUTDOWN_GRACE_SECONDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10)
+        .clamp(1, 60);
+
+    let serve_fut = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_future);
+
+    let server_res = tokio::select! {
+        res = serve_fut => Some(res),
+        _ = async {
+            grace_started.notified().await;
+            tokio::time::sleep(Duration::from_secs(grace_secs)).await;
+        } => {
+            tracing::warn!("Graceful shutdown exceeded {grace_secs}s (open keep-alive connections); forcing clean exit.");
+            None
+        }
+    };
 
     state.updater.stop().await;
     state.audit_log.shutdown();
 
-    if let Err(e) = server_res {
+    if let Some(Err(e)) = server_res {
         eprintln!("Server error: {e}");
         std::process::exit(1);
+    }
+
+    // Under systemd, exit with non-zero code 75 ONLY on an auto-update restart (so both
+    // Restart=always and Restart=on-failure trigger a clean restart), while deliberate stops
+    // always exit 0.
+    if !deliberate_stop.load(Ordering::SeqCst)
+        && state.restart_requested.load(Ordering::SeqCst)
+        && self_updater::is_running_under_systemd()
+    {
+        std::process::exit(SYSTEMD_RESTART_EXIT_CODE);
     }
 }

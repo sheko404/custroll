@@ -3,6 +3,7 @@
 //! in-flight drain tracking, and agent control state notifications.
 
 use crate::auth::{now_secs_f64, now_secs_i64};
+use crate::lock_unpoisoned;
 use crate::two_factor::{attach_grant_if_timed, TimedGrant, TwoFactorManager};
 use axum::extract::ws::{CloseFrame, Message};
 use serde::Serialize;
@@ -108,14 +109,14 @@ impl DeviceSession {
     pub fn to_view(&self) -> DeviceInfoView {
         DeviceInfoView {
             device_id: self.device_id.clone(),
-            device_name: self.device_name.lock().unwrap().clone(),
-            android_version: self.android_version.lock().unwrap().clone(),
-            platform: self.platform.lock().unwrap().clone(),
-            two_factor_enabled: *self.two_factor_enabled.lock().unwrap(),
-            screen_width: *self.screen_width.lock().unwrap(),
-            screen_height: *self.screen_height.lock().unwrap(),
+            device_name: lock_unpoisoned(&self.device_name).clone(),
+            android_version: lock_unpoisoned(&self.android_version).clone(),
+            platform: lock_unpoisoned(&self.platform).clone(),
+            two_factor_enabled: *lock_unpoisoned(&self.two_factor_enabled),
+            screen_width: *lock_unpoisoned(&self.screen_width),
+            screen_height: *lock_unpoisoned(&self.screen_height),
             connected_at: self.connected_at,
-            last_seen: *self.last_seen.lock().unwrap(),
+            last_seen: *lock_unpoisoned(&self.last_seen),
             online: true,
         }
     }
@@ -135,7 +136,7 @@ impl DeviceSession {
     }
 
     fn fail_all_pending(&self, msg: &str) {
-        let mut map = self.pending.lock().unwrap();
+        let mut map = lock_unpoisoned(&self.pending);
         for (_, tx) in map.drain() {
             let _ = tx.send(Err(HubError::Disconnected(msg.to_string())));
         }
@@ -243,7 +244,7 @@ impl DeviceHub {
         let map = self.devices.lock().await;
         for ((owner, did), sess) in map.iter() {
             if owner == owner_code && device_id.map(|d| d == did).unwrap_or(true) {
-                *sess.two_factor_enabled.lock().unwrap() = enabled;
+                *lock_unpoisoned(&sess.two_factor_enabled) = enabled;
             }
         }
     }
@@ -266,7 +267,7 @@ impl DeviceHub {
         map.values()
             .map(|s| {
                 let act = s.active_commands.load(Ordering::SeqCst);
-                let pend = s.pending.lock().unwrap().len();
+                let pend = lock_unpoisoned(&s.pending).len();
                 act.max(pend)
             })
             .sum()
@@ -389,8 +390,8 @@ impl DeviceHub {
             ));
         }
         owned.sort_by(|a, b| {
-            let la = *a.last_seen.lock().unwrap();
-            let lb = *b.last_seen.lock().unwrap();
+            let la = *lock_unpoisoned(&a.last_seen);
+            let lb = *lock_unpoisoned(&b.last_seen);
             lb.partial_cmp(&la).unwrap_or(std::cmp::Ordering::Equal)
         });
         Ok(owned.remove(0))
@@ -402,7 +403,7 @@ impl DeviceHub {
         device_id: Option<&str>,
     ) -> Result<SessionHandle, HubError> {
         let sess = self.resolve_session(owner_code, device_id).await?;
-        let platform = sess.platform.lock().unwrap().clone();
+        let platform = lock_unpoisoned(&sess.platform).clone();
         Ok(SessionHandle {
             conn_id: sess.conn_id,
             owner_code: sess.owner_code.clone(),
@@ -418,32 +419,32 @@ impl DeviceHub {
         payload: Value,
         two_factor: &TwoFactorManager,
     ) {
-        *session.last_seen.lock().unwrap() = now_secs_f64();
+        *lock_unpoisoned(&session.last_seen) = now_secs_f64();
         let msg_type = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match msg_type {
             "hello" => {
                 if let Some(dn) = payload.get("device_name").and_then(|v| v.as_str()) {
-                    *session.device_name.lock().unwrap() = dn.to_string();
+                    *lock_unpoisoned(&session.device_name) = dn.to_string();
                 }
                 if let Some(av) = payload.get("android_version") {
                     let av_s = match av {
                         Value::String(s) => s.clone(),
                         other => other.to_string(),
                     };
-                    *session.android_version.lock().unwrap() = av_s;
+                    *lock_unpoisoned(&session.android_version) = av_s;
                 }
-                let av_cur = session.android_version.lock().unwrap().clone();
+                let av_cur = lock_unpoisoned(&session.android_version).clone();
                 let explicit_plat = payload
                     .get("platform")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                *session.platform.lock().unwrap() =
+                *lock_unpoisoned(&session.platform) =
                     infer_platform(&session.device_id, &av_cur, explicit_plat);
                 if let Some(w) = payload.get("screen_width").and_then(|v| v.as_i64()) {
-                    *session.screen_width.lock().unwrap() = w;
+                    *lock_unpoisoned(&session.screen_width) = w;
                 }
                 if let Some(h) = payload.get("screen_height").and_then(|v| v.as_i64()) {
-                    *session.screen_height.lock().unwrap() = h;
+                    *lock_unpoisoned(&session.screen_height) = h;
                 }
                 // 2FA state is strictly controlled via device-credential REST (POST /api/2fa/settings),
                 // NEVER mutable over WebSocket hello or set_2fa frames.
@@ -481,7 +482,7 @@ impl DeviceHub {
         }
 
         if let Some(req_id) = payload.get("id").and_then(|v| v.as_str()) {
-            let tx_opt = session.pending.lock().unwrap().remove(req_id);
+            let tx_opt = lock_unpoisoned(&session.pending).remove(req_id);
             if let Some(tx) = tx_opt {
                 let _ = tx.send(Ok(payload));
             }
@@ -504,7 +505,7 @@ impl DeviceHub {
     }
 
     fn schedule_idle_control_clear(session: &Arc<DeviceSession>) {
-        let mut guard = session.idle_notify_task.lock().unwrap();
+        let mut guard = lock_unpoisoned(&session.idle_notify_task);
         if let Some(prev) = guard.take() {
             prev.abort();
         }
@@ -531,10 +532,10 @@ impl DeviceHub {
         let session = self.resolve_session(owner_code, device_id).await?;
         let req_id = Uuid::new_v4().simple().to_string();
         let (tx, rx) = oneshot::channel();
-        session.pending.lock().unwrap().insert(req_id.clone(), tx);
+        lock_unpoisoned(&session.pending).insert(req_id.clone(), tx);
 
         {
-            let mut guard = session.idle_notify_task.lock().unwrap();
+            let mut guard = lock_unpoisoned(&session.idle_notify_task);
             if let Some(prev) = guard.take() {
                 prev.abort();
             }
@@ -551,7 +552,7 @@ impl DeviceHub {
 
         let send_res = session.send_json(&message);
         let outcome = if let Err(e) = send_res {
-            session.pending.lock().unwrap().remove(&req_id);
+            lock_unpoisoned(&session.pending).remove(&req_id);
             Err(HubError::Disconnected(e))
         } else {
             match tokio::time::timeout(Duration::from_secs_f64(timeout_secs.max(0.5)), rx).await {
@@ -562,7 +563,7 @@ impl DeviceHub {
                 Ok(Ok(Err(e))) => Err(e),
                 Ok(Err(_)) => Err(HubError::Disconnected("Device disconnected".to_string())),
                 Err(_) => {
-                    session.pending.lock().unwrap().remove(&req_id);
+                    lock_unpoisoned(&session.pending).remove(&req_id);
                     Err(HubError::Timeout(format!(
                         "Command '{command}' timed out after {timeout_secs}s"
                     )))

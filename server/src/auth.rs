@@ -5,6 +5,7 @@
 //! - Single-use short-lived WebSocket tickets (`cwt_...`)
 //! - Per-IP rate limiter & per-code lockout with hard memory caps.
 
+use crate::{read_unpoisoned, safe_prefix, write_unpoisoned};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use rand::Rng;
@@ -216,7 +217,7 @@ impl CodeStore {
     }
 
     fn load(&self) {
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = write_unpoisoned(&self.inner);
         if self.path.exists() {
             inner.loaded_from_existing_file = true;
             if let Ok(raw) = fs::read_to_string(&self.path) {
@@ -309,11 +310,11 @@ impl CodeStore {
     }
 
     pub fn get_pairing_secret(&self) -> String {
-        self.inner.read().unwrap().pairing_secret.clone()
+        read_unpoisoned(&self.inner).pairing_secret.clone()
     }
 
     pub fn pairing_secret_auto_generated(&self) -> bool {
-        self.inner.read().unwrap().pairing_secret_auto_generated
+        read_unpoisoned(&self.inner).pairing_secret_auto_generated
     }
 
     pub fn verify_pairing_secret(&self, raw: &str) -> bool {
@@ -326,7 +327,7 @@ impl CodeStore {
     }
 
     pub fn rotate_pairing_secret(&self, env_file: Option<&Path>) -> RotatePairingResult {
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = write_unpoisoned(&self.inner);
         let new_secret = generate_pairing_secret();
         inner.pairing_secret = new_secret.clone();
 
@@ -407,7 +408,7 @@ impl CodeStore {
     }
 
     pub fn has_legacy_unpaired_codes(&self) -> bool {
-        let inner = self.inner.read().unwrap();
+        let inner = read_unpoisoned(&self.inner);
         inner.loaded_from_existing_file && !inner.codes.is_empty() && inner.devices.is_empty()
     }
 
@@ -435,10 +436,10 @@ Exact re-pair steps:\n\
     }
 
     pub fn create_code(&self, label: &str, device_id: Option<&str>) -> String {
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = write_unpoisoned(&self.inner);
         let code = Self::mint_unique_code_locked(&inner.codes);
         let lbl = if label.trim().is_empty() {
-            format!("user-{}", &code[..4])
+            format!("user-{}", safe_prefix(&code, 4))
         } else {
             label.trim().to_string()
         };
@@ -455,7 +456,7 @@ Exact re-pair steps:\n\
     }
 
     pub fn pair_device(&self, label: &str, device_id: Option<&str>) -> PairedDeviceResult {
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = write_unpoisoned(&self.inner);
         let dev_id = device_id
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
@@ -469,7 +470,7 @@ Exact re-pair steps:\n\
         let device_secret = generate_device_secret();
         let now = now_secs_i64();
         let clean_label = if label.trim().is_empty() {
-            format!("device-{}", &code[..4])
+            format!("device-{}", safe_prefix(&code, 4))
         } else {
             label.trim().to_string()
         };
@@ -506,7 +507,7 @@ Exact re-pair steps:\n\
             return None;
         }
         let candidate_hash = hash_secret(secret);
-        let inner = self.inner.read().unwrap();
+        let inner = read_unpoisoned(&self.inner);
         let mut matched: Option<&DeviceRecord> = None;
         for dev in inner.devices.values() {
             if !dev.secret_hash.is_empty() && ct_eq_str(&candidate_hash, &dev.secret_hash) {
@@ -525,7 +526,7 @@ Exact re-pair steps:\n\
     }
 
     pub fn mint_code_for_device(&self, device_id: &str, label: &str) -> Result<(String, String), String> {
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = write_unpoisoned(&self.inner);
         let (old_code, new_label) = {
             let dev = inner
                 .devices
@@ -540,7 +541,7 @@ Exact re-pair steps:\n\
         };
         let new_code = Self::mint_unique_code_locked(&inner.codes);
         let rec_label = if new_label.is_empty() {
-            format!("device-{}", &new_code[..4])
+            format!("device-{}", safe_prefix(&new_code, 4))
         } else {
             new_label.clone()
         };
@@ -574,7 +575,7 @@ Exact re-pair steps:\n\
         if code.len() != CODE_LENGTH {
             return None;
         }
-        let inner = self.inner.read().unwrap();
+        let inner = read_unpoisoned(&self.inner);
         if inner.codes.contains_key(&code) {
             Some(code)
         } else {
@@ -587,7 +588,7 @@ Exact re-pair steps:\n\
         if dev_id.is_empty() {
             return None;
         }
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = write_unpoisoned(&self.inner);
         let dev = inner.devices.remove(dev_id)?;
         let owner_code = dev.owner_code;
         let code_revoked = if !owner_code.is_empty() {
@@ -608,14 +609,12 @@ Exact re-pair steps:\n\
     }
 
     pub fn get_device(&self, device_id: &str) -> Option<DeviceRecord> {
-        self.inner.read().unwrap().devices.get(device_id.trim()).cloned()
+        read_unpoisoned(&self.inner).devices.get(device_id.trim()).cloned()
     }
 
     pub fn get_device_id_for_code(&self, owner_code: &str) -> String {
         let norm = normalize_code(owner_code);
-        self.inner
-            .read()
-            .unwrap()
+        read_unpoisoned(&self.inner)
             .codes
             .get(&norm)
             .and_then(|r| r.device_id.clone())
@@ -624,7 +623,7 @@ Exact re-pair steps:\n\
 
     pub fn revoke(&self, raw_code: &str) -> bool {
         let code = normalize_code(raw_code);
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = write_unpoisoned(&self.inner);
         if inner.codes.remove(&code).is_some() {
             let _ = self.save_locked(&inner);
             true
@@ -635,7 +634,7 @@ Exact re-pair steps:\n\
 
     pub fn issue_ws_ticket(&self, device_id: &str, ttl_seconds: u64) -> Result<WsTicketResult, String> {
         let now = now_secs_f64();
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = write_unpoisoned(&self.inner);
         inner.ws_tickets.retain(|_, v| v.expires_at > now);
         let dev = inner
             .devices
@@ -664,7 +663,7 @@ Exact re-pair steps:\n\
         if ticket.is_empty() || !ticket.starts_with(WS_TICKET_PREFIX) {
             return None;
         }
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = write_unpoisoned(&self.inner);
         let rec = inner.ws_tickets.remove(ticket)?;
         if rec.expires_at <= now_secs_f64() {
             return None;
@@ -680,7 +679,7 @@ Exact re-pair steps:\n\
     }
 
     pub fn list_codes(&self) -> HashMap<String, CodeRecord> {
-        self.inner.read().unwrap().codes.clone()
+        read_unpoisoned(&self.inner).codes.clone()
     }
 
     pub fn check_storage_health(&self) -> (bool, String) {
@@ -823,7 +822,7 @@ impl RateLimiter {
 
     pub fn check_rate_limit(&self, client_ip: &str) -> bool {
         let now = now_secs_f64();
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = write_unpoisoned(&self.inner);
         let count = if let Some(list) = inner.failed_attempts.get_mut(client_ip) {
             list.retain(|&t| now - t < 60.0);
             let len = list.len();
@@ -840,7 +839,7 @@ impl RateLimiter {
 
     pub fn record_failed_attempt(&self, client_ip: &str) {
         let now = now_secs_f64();
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = write_unpoisoned(&self.inner);
         let entry = inner
             .failed_attempts
             .entry(client_ip.to_string())
@@ -851,7 +850,7 @@ impl RateLimiter {
     }
 
     pub fn tracked_ip_count(&self) -> usize {
-        self.inner.read().unwrap().failed_attempts.len()
+        read_unpoisoned(&self.inner).failed_attempts.len()
     }
 
     pub fn get_code_lockout_remaining(&self, raw_key: &str) -> f64 {
@@ -859,7 +858,7 @@ impl RateLimiter {
         if key.is_empty() {
             return 0.0;
         }
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = write_unpoisoned(&self.inner);
         if let Some(&until) = inner.code_lockouts.get(&key) {
             let rem = until - now_secs_f64();
             if rem <= 0.0 {
@@ -884,7 +883,7 @@ impl RateLimiter {
             return 0.0;
         }
         let now = now_secs_f64();
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = write_unpoisoned(&self.inner);
         let entry = inner.code_failures.entry(key.clone()).or_default();
         entry.retain(|&t| now - t < 300.0);
         entry.push(now);
@@ -905,7 +904,7 @@ impl RateLimiter {
     pub fn clear_code_failures(&self, raw_key: &str) {
         let key = Self::lockout_key(raw_key);
         if !key.is_empty() {
-            let mut inner = self.inner.write().unwrap();
+            let mut inner = write_unpoisoned(&self.inner);
             inner.code_failures.remove(&key);
             inner.code_lockouts.remove(&key);
         }

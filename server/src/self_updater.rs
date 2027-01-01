@@ -2,21 +2,20 @@
 //!
 //! - Enabled by default (`AUTO_UPDATE_ENABLED=1`; set `AUTO_UPDATE_ENABLED=0` to disable).
 //! - Fast-forwards cleanly from `origin/main` without touching untracked runtime files.
-//! - Refuses to run on a dirty tracked working tree and reports which files are modified.
-//! - Builds the updated Rust release binary (`cargo build --release`, overridable via
-//!   `AUTO_UPDATE_BUILD_CMD`) and backs up the prior binary to `custroll-server.prev`.
-//! - Never restarts while a command is in flight: waits for drain; persists `pending_restart.json`
-//!   and retries on the next cycle if drain times out.
-//! - Restarts reliably both under systemd and standalone without a supervisor via a native
-//!   detached restarter helper (`--internal-restarter`) with zero external runtime dependencies.
-//! - Probes `/health` on the server's actual bound port. Unreachable probe logs a warning without
-//!   rolling back; unhealthy response runs `git reset --hard <old_commit>` + restores previous binary,
-//!   and ONLY clears `pending_restart.json` and records `bad_commits.json` if rollback succeeded.
+//! - Refuses to update OR roll back on a dirty tracked working tree (never destroys uncommitted work).
+//! - Builds the updated Rust release binary (`cargo build --release`), backing up the prior binary.
+//! - Never restarts while a command is in flight: waits for drain; retries on next cycle on timeout.
+//! - Restarts reliably BOTH under systemd (exiting with code 75, never spawning a competing restarter)
+//!   AND standalone (detached restarter with bounded shutdown wait, graceful stop awareness, and
+//!   anti-EADDRINUSE retry so you are never left with no running server).
+//! - Requires a **sustained** health failure (default 3 consecutive unhealthy checks) before rolling
+//!   back and blacklisting a commit; a single hiccup or unreachable probe never triggers rollback.
 
 use crate::audit_log::AuditLog;
 use crate::auth::{atomic_write_string_0600, now_secs_f64, now_secs_i64};
 use crate::boot_sentinel;
 use crate::device_hub::DeviceHub;
+use crate::{lock_unpoisoned, safe_prefix};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs;
@@ -29,6 +28,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 
 pub const NOTICE_MAX_AGE_SECONDS: f64 = 7.0 * 86400.0;
+pub const SYSTEMD_RESTART_EXIT_CODE: i32 = 75;
 
 fn env_bool(name: &str, default: bool) -> bool {
     match std::env::var(name) {
@@ -77,6 +77,16 @@ pub fn parse_port_from_argv(args: &[String]) -> Option<u16> {
     None
 }
 
+pub fn is_running_under_systemd() -> bool {
+    let inv = std::env::var("INVOCATION_ID")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    let notify = std::env::var("NOTIFY_SOCKET")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    inv || notify
+}
+
 async fn run_cmd(program: &str, args: &[&str], cwd: &Path, timeout_secs: f64) -> (i32, String, String) {
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(args)
@@ -98,6 +108,47 @@ async fn run_cmd(program: &str, args: &[&str], cwd: &Path, timeout_secs: f64) ->
             String::new(),
             format!("Command timed out after {timeout_secs}s: {program}"),
         ),
+    }
+}
+
+async fn dirty_tracked_files(repo_root: &Path) -> Vec<String> {
+    let (rc, out, _) = run_cmd(
+        "git",
+        &["status", "--porcelain", "--untracked-files=no"],
+        repo_root,
+        15.0,
+    )
+    .await;
+    if rc != 0 {
+        return vec!["(git status failed)".to_string()];
+    }
+    out.lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// Safe rollback helper: NEVER runs `git reset --hard` if tracked files have uncommitted edits.
+enum SafeResetOutcome {
+    Ok,
+    DirtyTree(Vec<String>),
+    Failed(String),
+}
+
+async fn safe_git_reset_hard(repo_root: &Path, target_commit: &str) -> SafeResetOutcome {
+    let dirty = dirty_tracked_files(repo_root).await;
+    if !dirty.is_empty() {
+        return SafeResetOutcome::DirtyTree(dirty);
+    }
+    let (rc, _, err) = run_cmd("git", &["reset", "--hard", target_commit], repo_root, 30.0).await;
+    if rc == 0 {
+        SafeResetOutcome::Ok
+    } else {
+        SafeResetOutcome::Failed(if err.is_empty() {
+            "git reset --hard failed".to_string()
+        } else {
+            err
+        })
     }
 }
 
@@ -129,6 +180,7 @@ pub struct ServerAutoUpdater {
     pub pending_restart_path: PathBuf,
     pub bad_commits_path: PathBuf,
     pub boot_sentinel_path: PathBuf,
+    pub stop_marker_path: PathBuf,
     pub enabled: bool,
     pub interval_seconds: u64,
     pub remote: String,
@@ -136,6 +188,8 @@ pub struct ServerAutoUpdater {
     pub reconnect_delay_ms: u64,
     pub drain_timeout_seconds: f64,
     pub health_check_timeout_seconds: f64,
+    pub min_unhealthy_checks: usize,
+    pub health_probe_interval_ms: u64,
     explicit_health_url: String,
     bound_port: AtomicU16,
     state: StdMutex<UpdaterState>,
@@ -147,6 +201,7 @@ pub struct ServerAutoUpdater {
     hub: StdMutex<Option<Arc<DeviceHub>>>,
     audit_log: StdMutex<Option<Arc<AuditLog>>>,
     shutdown_trigger: StdMutex<Option<Arc<Notify>>>,
+    restart_requested: StdMutex<Option<Arc<AtomicBool>>>,
     skip_build: bool,
 }
 
@@ -180,8 +235,18 @@ impl ServerAutoUpdater {
         let health_check_timeout_seconds = std::env::var("AUTO_UPDATE_HEALTH_TIMEOUT_SECONDS")
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or(15.0)
+            .unwrap_or(20.0)
             .max(0.2);
+        let min_unhealthy_checks = std::env::var("AUTO_UPDATE_MIN_UNHEALTHY_CHECKS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(3)
+            .max(2);
+        let health_probe_interval_ms = std::env::var("AUTO_UPDATE_HEALTH_PROBE_INTERVAL_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1000)
+            .clamp(25, 10_000);
         let explicit_health_url = std::env::var("AUTO_UPDATE_HEALTH_URL")
             .unwrap_or_default()
             .trim()
@@ -193,6 +258,7 @@ impl ServerAutoUpdater {
             pending_restart_path: server_dir.join("pending_restart.json"),
             bad_commits_path: server_dir.join("bad_commits.json"),
             boot_sentinel_path: server_dir.join("boot_sentinel.json"),
+            stop_marker_path: server_dir.join("stop_requested.marker"),
             server_dir,
             enabled,
             interval_seconds,
@@ -201,6 +267,8 @@ impl ServerAutoUpdater {
             reconnect_delay_ms,
             drain_timeout_seconds,
             health_check_timeout_seconds,
+            min_unhealthy_checks,
+            health_probe_interval_ms,
             explicit_health_url,
             bound_port: AtomicU16::new(0),
             state: StdMutex::new(UpdaterState {
@@ -215,6 +283,7 @@ impl ServerAutoUpdater {
             hub: StdMutex::new(None),
             audit_log: StdMutex::new(None),
             shutdown_trigger: StdMutex::new(None),
+            restart_requested: StdMutex::new(None),
             skip_build,
         }
     }
@@ -231,6 +300,8 @@ impl ServerAutoUpdater {
         s.interval_seconds = 5;
         s.drain_timeout_seconds = drain_timeout_seconds.max(0.05);
         s.health_check_timeout_seconds = health_check_timeout_seconds.max(0.1);
+        s.min_unhealthy_checks = 3;
+        s.health_probe_interval_ms = 40;
         s.skip_build = skip_build;
         s.explicit_health_url = String::new();
         s
@@ -241,10 +312,12 @@ impl ServerAutoUpdater {
         hub: Arc<DeviceHub>,
         audit_log: Arc<AuditLog>,
         shutdown_trigger: Arc<Notify>,
+        restart_requested: Arc<AtomicBool>,
     ) {
-        *self.hub.lock().unwrap() = Some(hub);
-        *self.audit_log.lock().unwrap() = Some(audit_log);
-        *self.shutdown_trigger.lock().unwrap() = Some(shutdown_trigger);
+        *lock_unpoisoned(&self.hub) = Some(hub);
+        *lock_unpoisoned(&self.audit_log) = Some(audit_log);
+        *lock_unpoisoned(&self.shutdown_trigger) = Some(shutdown_trigger);
+        *lock_unpoisoned(&self.restart_requested) = Some(restart_requested);
     }
 
     pub fn set_bound_port(&self, port: u16) {
@@ -283,7 +356,7 @@ impl ServerAutoUpdater {
         if !self.enabled {
             return (true, "disabled".to_string());
         }
-        let guard = self.loop_task.lock().unwrap();
+        let guard = lock_unpoisoned(&self.loop_task);
         match guard.as_ref() {
             None => (false, "updater_task_not_started".to_string()),
             Some(h) if h.is_finished() => (false, "updater_task_exited".to_string()),
@@ -292,18 +365,15 @@ impl ServerAutoUpdater {
     }
 
     pub fn status(&self) -> Value {
-        let st = self.state.lock().unwrap();
-        let short_commit = if st.current_commit.len() > 12 {
-            st.current_commit[..12].to_string()
-        } else {
-            st.current_commit.clone()
-        };
+        let st = lock_unpoisoned(&self.state);
+        let short_commit = safe_prefix(&st.current_commit, 12).to_string();
         json!({
             "enabled": self.enabled,
             "pid": std::process::id(),
             "bound_port": self.detect_bound_port(),
             "health_check_url": self.resolve_health_check_url(),
             "interval_seconds": self.interval_seconds,
+            "min_unhealthy_checks": self.min_unhealthy_checks,
             "remote": self.remote,
             "branch": self.branch,
             "current_commit": short_commit,
@@ -466,7 +536,7 @@ impl ServerAutoUpdater {
 
     async fn detect_repo_root(&self) -> Option<PathBuf> {
         {
-            let st = self.state.lock().unwrap();
+            let st = lock_unpoisoned(&self.state);
             if let Some(root) = &st.repo_root {
                 if root.join(".git").exists() {
                     return Some(root.clone());
@@ -477,19 +547,19 @@ impl ServerAutoUpdater {
         if rc == 0 && !out.is_empty() {
             let root = PathBuf::from(out);
             let (rc_h, head, _) = run_cmd("git", &["rev-parse", "HEAD"], &root, 10.0).await;
-            let mut st = self.state.lock().unwrap();
+            let mut st = lock_unpoisoned(&self.state);
             st.repo_root = Some(root.clone());
             if rc_h == 0 && !head.is_empty() {
                 st.current_commit = head;
             }
             return Some(root);
         }
-        self.state.lock().unwrap().repo_root = None;
+        lock_unpoisoned(&self.state).repo_root = None;
         None
     }
 
     fn flush_audit(&self) {
-        if let Some(al) = self.audit_log.lock().unwrap().as_ref() {
+        if let Some(al) = lock_unpoisoned(&self.audit_log).as_ref() {
             al.flush();
         }
     }
@@ -502,7 +572,7 @@ impl ServerAutoUpdater {
         version: &str,
         decision: &str,
     ) {
-        if let Some(al) = self.audit_log.lock().unwrap().as_ref() {
+        if let Some(al) = lock_unpoisoned(&self.audit_log).as_ref() {
             al.append(
                 "SYSTEM",
                 "server",
@@ -574,7 +644,6 @@ impl ServerAutoUpdater {
         let cwd = std::env::current_dir().unwrap_or_else(|_| self.server_dir.clone());
         let orig_args: Vec<String> = std::env::args().skip(1).collect();
 
-        // Target binary to relaunch: prefer freshly compiled target/release binary if present
         let bin_name = if cfg!(windows) {
             "custroll-server.exe"
         } else {
@@ -592,6 +661,7 @@ impl ServerAutoUpdater {
             std::process::id().to_string(),
             cwd.to_string_lossy().to_string(),
             self.boot_sentinel_path.to_string_lossy().to_string(),
+            self.stop_marker_path.to_string_lossy().to_string(),
             launch_exe.to_string_lossy().to_string(),
             "--".to_string(),
         ];
@@ -616,7 +686,6 @@ impl ServerAutoUpdater {
             use std::os::unix::process::CommandExt;
             unsafe {
                 cmd.pre_exec(|| {
-                    // Detach into a new session so it survives parent exit
                     if libc_setsid() == -1 {
                         return Err(std::io::Error::last_os_error());
                     }
@@ -631,7 +700,7 @@ impl ServerAutoUpdater {
 
     fn schedule_process_restart(self: &Arc<Self>) {
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = lock_unpoisoned(&self.state);
             st.restart_pending = true;
             if st.restart_dispatched {
                 return;
@@ -646,14 +715,22 @@ impl ServerAutoUpdater {
             tokio::time::sleep(Duration::from_millis(150)).await;
             this.flush_audit();
 
-            let under_systemd = std::env::var("INVOCATION_ID")
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false);
+            // If a deliberate stop arrived in the meantime, do NOT restart!
+            if this.stop_marker_path.exists() {
+                tracing::info!("Deliberate stop requested; cancelling auto-update restart.");
+                return;
+            }
+
+            let under_systemd = is_running_under_systemd();
             let mode = std::env::var("AUTO_UPDATE_RESTART_MODE")
                 .unwrap_or_else(|_| "auto".to_string())
                 .trim()
                 .to_lowercase();
-            let should_spawn = mode == "exec" || (mode == "auto" && !under_systemd);
+            let should_spawn = match mode.as_str() {
+                "exec" | "standalone" => true,
+                "systemd" => false,
+                _ => !under_systemd,
+            };
 
             if should_spawn {
                 if let Err(e) = this.spawn_detached_restarter() {
@@ -662,10 +739,13 @@ impl ServerAutoUpdater {
                 }
             }
 
-            if let Some(trig) = this.shutdown_trigger.lock().unwrap().as_ref() {
+            if let Some(rr) = lock_unpoisoned(&this.restart_requested).as_ref() {
+                rr.store(true, Ordering::SeqCst);
+            }
+            if let Some(trig) = lock_unpoisoned(&this.shutdown_trigger).as_ref() {
                 trig.notify_waiters();
             } else {
-                std::process::exit(0);
+                std::process::exit(if under_systemd { SYSTEMD_RESTART_EXIT_CODE } else { 0 });
             }
         });
     }
@@ -689,7 +769,7 @@ impl ServerAutoUpdater {
         let commit_short = pending
             .get("commit_short")
             .and_then(|v| v.as_str())
-            .unwrap_or(&new_commit[..new_commit.len().min(12)])
+            .unwrap_or_else(|| safe_prefix(&new_commit, 12))
             .to_string();
         let subject = pending
             .get("summary")
@@ -711,7 +791,7 @@ impl ServerAutoUpdater {
             .unwrap_or("")
             .to_string();
 
-        let hub_opt = self.hub.lock().unwrap().clone();
+        let hub_opt = lock_unpoisoned(&self.hub).clone();
         let drained = if let Some(hub) = &hub_opt {
             hub.wait_for_drain(self.drain_timeout_seconds, 0.05).await
         } else {
@@ -727,7 +807,7 @@ impl ServerAutoUpdater {
                 self.drain_timeout_seconds
             );
             {
-                let mut st = self.state.lock().unwrap();
+                let mut st = lock_unpoisoned(&self.state);
                 st.last_status = "updated_waiting_drain".to_string();
                 st.last_error = err_msg;
             }
@@ -737,7 +817,7 @@ impl ServerAutoUpdater {
                 "restarted": false,
                 "pending_restart": true,
                 "status": "updated_waiting_drain",
-                "old_commit": &old_commit[..old_commit.len().min(12)],
+                "old_commit": safe_prefix(&old_commit, 12),
                 "new_commit": commit_short,
                 "subject": subject,
                 "changed_files": changed_files,
@@ -748,7 +828,7 @@ impl ServerAutoUpdater {
         pending["restart_triggered"] = json!(true);
         pending["restarted_at"] = json!(now_secs_i64());
         self.save_pending_restart(&pending);
-        self.state.lock().unwrap().last_status = "updated_restarting".to_string();
+        lock_unpoisoned(&self.state).last_status = "updated_restarting".to_string();
 
         let notified = if let Some(hub) = &hub_opt {
             hub.notify_all_restarting("server_update", &commit_short, self.reconnect_delay_ms)
@@ -769,7 +849,7 @@ impl ServerAutoUpdater {
             "restarted": trigger_restart,
             "pending_restart": true,
             "status": "updated_restarting",
-            "old_commit": &old_commit[..old_commit.len().min(12)],
+            "old_commit": safe_prefix(&old_commit, 12),
             "new_commit": commit_short,
             "subject": subject,
             "changed_files": changed_files,
@@ -779,6 +859,10 @@ impl ServerAutoUpdater {
         })
     }
 
+    /// Post-restart health verification:
+    /// - A single unhealthy probe (hiccup) does NOT roll back or blacklist!
+    /// - Requires `min_unhealthy_checks` (default 3) consecutive unhealthy probes before rolling back.
+    /// - Never rolls back over uncommitted tracked file edits (`rollback_skipped_dirty_tree`).
     pub async fn verify_post_restart_health_with_probe<F, Fut>(
         self: &Arc<Self>,
         probe_fn: Option<F>,
@@ -814,7 +898,7 @@ impl ServerAutoUpdater {
         let commit_short = pending
             .get("commit_short")
             .and_then(|v| v.as_str())
-            .unwrap_or(&new_commit[..new_commit.len().min(12)])
+            .unwrap_or_else(|| safe_prefix(&new_commit, 12))
             .to_string();
         let version = pending
             .get("version")
@@ -842,8 +926,12 @@ impl ServerAutoUpdater {
             .build()
             .unwrap_or_default();
         let deadline = Instant::now() + Duration::from_secs_f64(self.health_check_timeout_seconds);
+        let probe_sleep = Duration::from_millis(self.health_probe_interval_ms);
+        let needed_failures = self.min_unhealthy_checks.max(2);
+
         let mut verdict = HealthVerdict::Unreachable;
-        let mut saw_unhealthy = false;
+        let mut consecutive_unhealthy: usize = 0;
+        let mut total_unhealthy: usize = 0;
 
         while Instant::now() < deadline {
             verdict = if let Some(ref pf) = probe_fn {
@@ -867,13 +955,29 @@ impl ServerAutoUpdater {
                     Err(_) => HealthVerdict::Unhealthy,
                 }
             };
-            if verdict == HealthVerdict::Healthy {
+
+            match verdict {
+                HealthVerdict::Healthy => {
+                    consecutive_unhealthy = 0;
+                    break;
+                }
+                HealthVerdict::Unhealthy => {
+                    consecutive_unhealthy += 1;
+                    total_unhealthy += 1;
+                    if consecutive_unhealthy >= needed_failures {
+                        break;
+                    }
+                }
+                HealthVerdict::Unreachable => {
+                    // An unreachable probe resets the consecutive unhealthy streak
+                    consecutive_unhealthy = 0;
+                }
+            }
+
+            if Instant::now() >= deadline {
                 break;
             }
-            if verdict == HealthVerdict::Unhealthy {
-                saw_unhealthy = true;
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::time::sleep(probe_sleep).await;
         }
 
         if verdict == HealthVerdict::Healthy {
@@ -881,7 +985,7 @@ impl ServerAutoUpdater {
             boot_sentinel::clear_boot_sentinel(&self.server_dir);
             self.save_update_notice(&commit_short, &version, &summary, &changed_files);
             {
-                let mut st = self.state.lock().unwrap();
+                let mut st = lock_unpoisoned(&self.state);
                 if !new_commit.is_empty() {
                     st.current_commit = new_commit.clone();
                 }
@@ -892,7 +996,7 @@ impl ServerAutoUpdater {
             println!(
                 "[CUSTROLL AUTO-UPDATE] Post-restart health check PASSED for {commit_short} (v{version})."
             );
-            let hub_opt = self.hub.lock().unwrap().clone();
+            let hub_opt = lock_unpoisoned(&self.hub).clone();
             if let Some(hub) = hub_opt {
                 let _ = hub
                     .broadcast_update_notice(
@@ -909,13 +1013,13 @@ impl ServerAutoUpdater {
             });
         }
 
-        if !saw_unhealthy && verdict == HealthVerdict::Unreachable {
+        if total_unhealthy == 0 {
             let warn_msg = format!(
                 "Post-restart health probe could not reach {} (nothing listening on probed port). Skipping rollback; check bound port or AUTO_UPDATE_HEALTH_URL.",
                 self.resolve_health_check_url()
             );
             {
-                let mut st = self.state.lock().unwrap();
+                let mut st = lock_unpoisoned(&self.state);
                 st.last_status = "health_probe_unreachable".to_string();
                 st.last_error = warn_msg.clone();
             }
@@ -930,40 +1034,82 @@ impl ServerAutoUpdater {
             });
         }
 
-        // Unhealthy -> rollback
-        let repo = self.detect_repo_root().await;
-        let (rolled_back, rb_err) = if let (Some(root), false) = (repo, old_commit.is_empty()) {
-            let (rc, _, err) = run_cmd("git", &["reset", "--hard", &old_commit], &root, 30.0).await;
-            if rc == 0 {
-                boot_sentinel::restore_backup_binary(&self.server_dir);
-                (true, String::new())
-            } else {
-                (false, err)
-            }
-        } else {
-            (false, "missing repo or old_commit".to_string())
-        };
-
-        if !rolled_back {
-            let err_msg = format!(
-                "Post-restart health check failed for {commit_short}, and rollback to {} FAILED ({}). Keeping pending_restart.json for retry.",
-                &old_commit[..old_commit.len().min(12)],
-                if rb_err.is_empty() { "git reset failed" } else { &rb_err }
+        // Only a SUSTAINED failure (>= min_unhealthy_checks consecutive unhealthy checks) triggers rollback!
+        if consecutive_unhealthy < needed_failures {
+            let warn_msg = format!(
+                "Post-restart health check for {commit_short} saw transient/non-sustained failure ({consecutive_unhealthy}/{needed_failures} consecutive unhealthy checks, total={total_unhealthy}). Skipping rollback and blacklist."
             );
             {
-                let mut st = self.state.lock().unwrap();
-                st.last_status = "rollback_failed".to_string();
-                st.last_error = err_msg.clone();
+                let mut st = lock_unpoisoned(&self.state);
+                st.last_status = "health_probe_transient_failure".to_string();
+                st.last_error = warn_msg.clone();
             }
-            println!("[CUSTROLL AUTO-UPDATE] {err_msg}");
+            println!("[CUSTROLL AUTO-UPDATE WARNING] {warn_msg}");
             return json!({
                 "checked": true,
                 "healthy": false,
                 "rolled_back": false,
-                "status": "rollback_failed",
-                "failed_commit": commit_short,
-                "error": err_msg,
+                "status": "health_probe_transient_failure",
+                "consecutive_unhealthy": consecutive_unhealthy,
+                "required_unhealthy": needed_failures,
+                "warning": warn_msg,
+                "commit": commit_short,
             });
+        }
+
+        // Sustained unhealthy failure -> safe rollback (refuses if tracked tree has uncommitted edits!)
+        let repo = self.detect_repo_root().await;
+        let reset_outcome = if let (Some(root), false) = (repo, old_commit.is_empty()) {
+            safe_git_reset_hard(&root, &old_commit).await
+        } else {
+            SafeResetOutcome::Failed("missing repo or old_commit".to_string())
+        };
+
+        match reset_outcome {
+            SafeResetOutcome::DirtyTree(dirty_files) => {
+                let detail = dirty_files.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
+                let err_msg = format!(
+                    "Post-restart health check failed persistently for {commit_short}, but refusing automatic rollback because tracked files have uncommitted changes ({detail}). Keeping pending_restart.json and leaving your uncommitted work untouched."
+                );
+                {
+                    let mut st = lock_unpoisoned(&self.state);
+                    st.last_status = "rollback_skipped_dirty_tree".to_string();
+                    st.last_error = err_msg.clone();
+                }
+                println!("[CUSTROLL AUTO-UPDATE] {err_msg}");
+                return json!({
+                    "checked": true,
+                    "healthy": false,
+                    "rolled_back": false,
+                    "status": "rollback_skipped_dirty_tree",
+                    "failed_commit": commit_short,
+                    "dirty_files": dirty_files,
+                    "error": err_msg,
+                });
+            }
+            SafeResetOutcome::Failed(rb_err) => {
+                let err_msg = format!(
+                    "Post-restart health check failed persistently for {commit_short}, and rollback to {} FAILED ({rb_err}). Keeping pending_restart.json for retry.",
+                    safe_prefix(&old_commit, 12),
+                );
+                {
+                    let mut st = lock_unpoisoned(&self.state);
+                    st.last_status = "rollback_failed".to_string();
+                    st.last_error = err_msg.clone();
+                }
+                println!("[CUSTROLL AUTO-UPDATE] {err_msg}");
+                return json!({
+                    "checked": true,
+                    "healthy": false,
+                    "rolled_back": false,
+                    "status": "rollback_failed",
+                    "failed_commit": commit_short,
+                    "error": err_msg,
+                });
+            }
+            SafeResetOutcome::Ok => {
+                boot_sentinel::restore_backup_binary(&self.server_dir);
+            }
         }
 
         // Rollback succeeded -> clear markers & record bad commit
@@ -972,22 +1118,18 @@ impl ServerAutoUpdater {
         if !new_commit.is_empty() {
             self.record_bad_commit(&new_commit);
         }
+        let old_short = safe_prefix(&old_commit, 12).to_string();
         let msg = format!(
-            "Post-restart health check failed for {commit_short}; rolled back to {}.",
-            &old_commit[..old_commit.len().min(12)]
+            "Post-restart health check failed persistently ({consecutive_unhealthy} consecutive failures) for {commit_short}; rolled back to {old_short}."
         );
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = lock_unpoisoned(&self.state);
             st.last_status = "rolled_back_unhealthy".to_string();
             st.last_error = msg.clone();
         }
         println!("[CUSTROLL AUTO-UPDATE] {msg}");
         self.record_audit(
-            if old_commit.is_empty() {
-                &commit_short
-            } else {
-                &old_commit[..old_commit.len().min(12)]
-            },
+            if old_short.is_empty() { &commit_short } else { &old_short },
             &format!("Rollback from unhealthy commit {commit_short}: {summary}"),
             &changed_files,
             &version,
@@ -1005,8 +1147,9 @@ impl ServerAutoUpdater {
             "healthy": false,
             "rolled_back": true,
             "status": "rolled_back_unhealthy",
+            "consecutive_unhealthy": consecutive_unhealthy,
             "failed_commit": commit_short,
-            "restored_commit": &old_commit[..old_commit.len().min(12)],
+            "restored_commit": old_short,
         })
     }
 
@@ -1019,13 +1162,13 @@ impl ServerAutoUpdater {
     pub async fn check_and_update(self: &Arc<Self>, trigger_restart: bool) -> Value {
         let _guard = self.op_lock.lock().await;
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = lock_unpoisoned(&self.state);
             st.last_check_at = Some(now_secs_f64());
             st.last_error.clear();
         }
 
         let Some(repo) = self.detect_repo_root().await else {
-            self.state.lock().unwrap().last_status = "not_a_git_repo".to_string();
+            lock_unpoisoned(&self.state).last_status = "not_a_git_repo".to_string();
             return json!({"ok": true, "updated": false, "status": "not_a_git_repo"});
         };
 
@@ -1043,7 +1186,7 @@ impl ServerAutoUpdater {
 
         let (rc_head, old_commit, err) = run_cmd("git", &["rev-parse", "HEAD"], &repo, 15.0).await;
         if rc_head != 0 || old_commit.is_empty() {
-            let mut st = self.state.lock().unwrap();
+            let mut st = lock_unpoisoned(&self.state);
             st.last_status = "git_error".to_string();
             st.last_error = if err.is_empty() {
                 "Failed to read HEAD commit".to_string()
@@ -1052,29 +1195,16 @@ impl ServerAutoUpdater {
             };
             return json!({"ok": false, "updated": false, "status": "git_error", "error": st.last_error});
         }
-        self.state.lock().unwrap().current_commit = old_commit.clone();
+        lock_unpoisoned(&self.state).current_commit = old_commit.clone();
 
-        let (rc_d1, _, _) = run_cmd("git", &["diff", "--quiet"], &repo, 15.0).await;
-        let (rc_d2, _, _) = run_cmd("git", &["diff", "--cached", "--quiet"], &repo, 15.0).await;
-        if rc_d1 != 0 || rc_d2 != 0 {
-            let (_, dirty_out, _) =
-                run_cmd("git", &["status", "--porcelain", "--untracked-files=no"], &repo, 15.0)
-                    .await;
-            let dirty_files: Vec<String> = dirty_out
-                .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect();
-            let detail = if dirty_files.is_empty() {
-                "tracked files modified".to_string()
-            } else {
-                dirty_files.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
-            };
+        let dirty_files = dirty_tracked_files(&repo).await;
+        if !dirty_files.is_empty() {
+            let detail = dirty_files.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
             let msg = format!(
                 "Refusing to auto-update on a dirty working tree ({detail}). Commit, stash, or revert local changes first."
             );
             {
-                let mut st = self.state.lock().unwrap();
+                let mut st = lock_unpoisoned(&self.state);
                 st.last_status = "skipped_dirty_tree".to_string();
                 st.last_error = msg.clone();
             }
@@ -1096,7 +1226,7 @@ impl ServerAutoUpdater {
             } else {
                 fetch_err
             };
-            let mut st = self.state.lock().unwrap();
+            let mut st = lock_unpoisoned(&self.state);
             st.last_status = "fetch_failed".to_string();
             st.last_error = err_s.clone();
             return json!({"ok": false, "updated": false, "status": "fetch_failed", "error": err_s});
@@ -1112,7 +1242,7 @@ impl ServerAutoUpdater {
             } else {
                 cnt_err
             };
-            let mut st = self.state.lock().unwrap();
+            let mut st = lock_unpoisoned(&self.state);
             st.last_status = "rev_list_failed".to_string();
             st.last_error = err_s.clone();
             return json!({"ok": false, "updated": false, "status": "rev_list_failed", "error": err_s});
@@ -1120,23 +1250,23 @@ impl ServerAutoUpdater {
 
         let behind_count: usize = cnt_out.parse().unwrap_or(0);
         if behind_count == 0 {
-            self.state.lock().unwrap().last_status = "up_to_date".to_string();
+            lock_unpoisoned(&self.state).last_status = "up_to_date".to_string();
             return json!({
                 "ok": true,
                 "updated": false,
                 "status": "up_to_date",
-                "commit": &old_commit[..old_commit.len().min(12)],
+                "commit": safe_prefix(&old_commit, 12),
             });
         }
 
         let (_, remote_head, _) = run_cmd("git", &["rev-parse", &remote_ref], &repo, 15.0).await;
         if !remote_head.is_empty() && self.load_bad_commits().contains(&remote_head) {
+            let rh_short = safe_prefix(&remote_head, 12);
             let msg = format!(
-                "Skipping remote commit {} which previously failed health/boot checks. Clear via DELETE /api/server/update/bad-commits or remove server/bad_commits.json.",
-                &remote_head[..remote_head.len().min(12)]
+                "Skipping remote commit {rh_short} which previously failed health/boot checks. Clear via DELETE /api/server/update/bad-commits or remove server/bad_commits.json."
             );
             {
-                let mut st = self.state.lock().unwrap();
+                let mut st = lock_unpoisoned(&self.state);
                 st.last_status = "skipped_known_bad_commit".to_string();
                 st.last_error = msg.clone();
             }
@@ -1144,12 +1274,12 @@ impl ServerAutoUpdater {
                 "ok": true,
                 "updated": false,
                 "status": "skipped_known_bad_commit",
-                "commit": &remote_head[..remote_head.len().min(12)],
+                "commit": rh_short,
                 "error": msg,
             });
         }
 
-        self.state.lock().unwrap().updating = true;
+        lock_unpoisoned(&self.state).updating = true;
         let result = async {
             let (rc_pull, _, pull_err) = run_cmd(
                 "git",
@@ -1164,7 +1294,7 @@ impl ServerAutoUpdater {
                 } else {
                     pull_err
                 };
-                let mut st = self.state.lock().unwrap();
+                let mut st = lock_unpoisoned(&self.state);
                 st.last_status = "pull_failed".to_string();
                 st.last_error = err_s.clone();
                 return json!({"ok": false, "updated": false, "status": "pull_failed", "error": err_s});
@@ -1172,8 +1302,25 @@ impl ServerAutoUpdater {
 
             let (build_ok, build_err) = self.build_rust_release().await;
             if !build_ok {
-                let _ = run_cmd("git", &["reset", "--hard", &old_commit], &repo, 30.0).await;
-                let mut st = self.state.lock().unwrap();
+                match safe_git_reset_hard(&repo, &old_commit).await {
+                    SafeResetOutcome::Ok => {}
+                    SafeResetOutcome::DirtyTree(df) => {
+                        let detail = df.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
+                        let msg = format!("Build failed ({build_err}), and rollback skipped because tracked files are dirty ({detail}).");
+                        let mut st = lock_unpoisoned(&self.state);
+                        st.last_status = "rollback_skipped_dirty_tree".to_string();
+                        st.last_error = msg.clone();
+                        return json!({"ok": false, "updated": false, "status": "rollback_skipped_dirty_tree", "error": msg});
+                    }
+                    SafeResetOutcome::Failed(e) => {
+                        let msg = format!("Build failed ({build_err}), and rollback failed ({e}).");
+                        let mut st = lock_unpoisoned(&self.state);
+                        st.last_status = "rollback_failed".to_string();
+                        st.last_error = msg.clone();
+                        return json!({"ok": false, "updated": false, "status": "rollback_failed", "error": msg});
+                    }
+                }
+                let mut st = lock_unpoisoned(&self.state);
                 st.last_status = "rollback_build_failed".to_string();
                 st.last_error = build_err.clone();
                 return json!({"ok": false, "updated": false, "status": "rollback_build_failed", "error": build_err});
@@ -1196,7 +1343,7 @@ impl ServerAutoUpdater {
             } else {
                 new_commit
             };
-            let commit_short = final_commit[..final_commit.len().min(12)].to_string();
+            let commit_short = safe_prefix(&final_commit, 12).to_string();
             let subject = if subject_out.is_empty() {
                 format!("Updated to {commit_short}")
             } else {
@@ -1205,7 +1352,7 @@ impl ServerAutoUpdater {
             let new_version = extract_app_version(&self.server_dir, &commit_short);
 
             {
-                let mut st = self.state.lock().unwrap();
+                let mut st = lock_unpoisoned(&self.state);
                 st.current_commit = final_commit.clone();
                 st.last_update_at = Some(now_secs_f64());
                 st.last_update_summary = subject.clone();
@@ -1237,13 +1384,13 @@ impl ServerAutoUpdater {
                 .await
         }
         .await;
-        self.state.lock().unwrap().updating = false;
+        lock_unpoisoned(&self.state).updating = false;
         result
     }
 
     pub fn start(self: &Arc<Self>) {
         if self.load_pending_restart().is_some() {
-            let mut hguard = self.health_task.lock().unwrap();
+            let mut hguard = lock_unpoisoned(&self.health_task);
             if hguard.as_ref().map(|h| h.is_finished()).unwrap_or(true) {
                 let this = Arc::clone(self);
                 *hguard = Some(tokio::spawn(async move {
@@ -1252,10 +1399,10 @@ impl ServerAutoUpdater {
             }
         }
         if !self.enabled {
-            self.state.lock().unwrap().last_status = "disabled".to_string();
+            lock_unpoisoned(&self.state).last_status = "disabled".to_string();
             return;
         }
-        let mut lguard = self.loop_task.lock().unwrap();
+        let mut lguard = lock_unpoisoned(&self.loop_task);
         if lguard.as_ref().map(|h| !h.is_finished()).unwrap_or(false) {
             return;
         }
@@ -1270,7 +1417,7 @@ impl ServerAutoUpdater {
             }
             while !this.stopped.load(Ordering::SeqCst) {
                 let _ = this.check_and_update(true).await;
-                if this.state.lock().unwrap().restart_pending {
+                if lock_unpoisoned(&this.state).restart_pending {
                     return;
                 }
                 tokio::select! {
@@ -1284,10 +1431,10 @@ impl ServerAutoUpdater {
     pub async fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         self.stop_notify.notify_waiters();
-        if let Some(h) = self.loop_task.lock().unwrap().take() {
+        if let Some(h) = lock_unpoisoned(&self.loop_task).take() {
             h.abort();
         }
-        if let Some(h) = self.health_task.lock().unwrap().take() {
+        if let Some(h) = lock_unpoisoned(&self.health_task).take() {
             h.abort();
         }
         self.flush_audit();
@@ -1303,22 +1450,51 @@ fn libc_setsid() -> i32 {
 }
 
 /// Detached restarter entry point invoked as:
-/// `custroll-server --internal-restarter <old_pid> <cwd> <sentinel_path> <launch_exe> -- [args...]`
+/// `custroll-server --internal-restarter <old_pid> <cwd> <sentinel_path> <stop_marker_path> <launch_exe> -- [args...]`
 pub fn run_internal_restarter(args: &[String]) -> ! {
-    if args.len() < 7 {
+    if args.len() < 8 {
         std::process::exit(1);
     }
     let old_pid: u32 = args[2].parse().unwrap_or(0);
     let cwd = PathBuf::from(&args[3]);
     let sentinel_path = PathBuf::from(&args[4]);
-    let launch_exe = PathBuf::from(&args[5]);
-    let launch_args: Vec<String> = args.iter().skip(7).cloned().collect();
+    let stop_marker_path = PathBuf::from(&args[5]);
+    let launch_exe = PathBuf::from(&args[6]);
+    let launch_args: Vec<String> = args.iter().skip(8).cloned().collect();
 
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let wait_secs: u64 = std::env::var("AUTO_UPDATE_RESTART_WAIT_SECONDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(45)
+        .max(5);
+
+    // 1. Wait patiently for old_pid to finish graceful shutdown & release the socket.
+    //    Abort immediately if the user deliberately stopped the server.
+    let deadline = Instant::now() + Duration::from_secs(wait_secs);
     while Instant::now() < deadline && pid_alive(old_pid) {
+        if stop_marker_path.exists() {
+            let _ = fs::remove_file(&stop_marker_path);
+            std::process::exit(0);
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
+
+    if stop_marker_path.exists() {
+        let _ = fs::remove_file(&stop_marker_path);
+        std::process::exit(0);
+    }
+
+    // 2. If old_pid is STILL holding the port past the grace wait, terminate it cleanly
+    //    so we NEVER spawn into EADDRINUSE and leave the user with zero running servers.
+    if pid_alive(old_pid) {
+        terminate_pid_graceful_then_kill(old_pid);
+    }
+
     std::thread::sleep(Duration::from_millis(250));
+    if stop_marker_path.exists() {
+        let _ = fs::remove_file(&stop_marker_path);
+        std::process::exit(0);
+    }
 
     let spawn_once = || {
         let mut cmd = Command::new(&launch_exe);
@@ -1347,14 +1523,39 @@ pub fn run_internal_restarter(args: &[String]) -> ! {
         cmd.spawn()
     };
 
-    if let Ok(mut child) = spawn_once() {
+    // 3. Spawn new server; if it dies within 5s due to boot crash (NOT deliberate stop / signal),
+    //    relaunch once so boot_sentinel automatically rolls back, or retry brief socket release.
+    let mut attempts = 0;
+    while attempts < 3 {
+        attempts += 1;
+        if stop_marker_path.exists() {
+            let _ = fs::remove_file(&stop_marker_path);
+            std::process::exit(0);
+        }
+        let Ok(mut child) = spawn_once() else {
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        };
         let watch_end = Instant::now() + Duration::from_secs(5);
+        let mut crashed_early = false;
         while Instant::now() < watch_end {
+            if stop_marker_path.exists() {
+                // User deliberately stopped the newly started server -> do NOT resurrect it!
+                std::process::exit(0);
+            }
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    if !status.success() && sentinel_path.exists() {
-                        std::thread::sleep(Duration::from_millis(250));
-                        let _ = spawn_once();
+                    if stop_marker_path.exists() {
+                        std::process::exit(0);
+                    }
+                    // On Unix, status.code() is None if killed by SIGTERM/SIGINT -> never resurrect!
+                    let non_zero_exit = match status.code() {
+                        Some(0) => false,
+                        Some(_) => true,
+                        None => false,
+                    };
+                    if non_zero_exit && sentinel_path.exists() {
+                        crashed_early = true;
                     }
                     break;
                 }
@@ -1362,6 +1563,10 @@ pub fn run_internal_restarter(args: &[String]) -> ! {
                 Err(_) => break,
             }
         }
+        if !crashed_early {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(400));
     }
     std::process::exit(0);
 }
@@ -1375,6 +1580,32 @@ fn pid_alive(pid: u32) -> bool {
         fn kill(pid: i32, sig: i32) -> i32;
     }
     unsafe { kill(pid as i32, 0) == 0 }
+}
+
+#[cfg(unix)]
+fn terminate_pid_graceful_then_kill(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    unsafe {
+        let _ = kill(pid as i32, 15); // SIGTERM
+    }
+    let dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl && pid_alive(pid) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if pid_alive(pid) {
+        unsafe {
+            let _ = kill(pid as i32, 9); // SIGKILL
+        }
+        let dl2 = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < dl2 && pid_alive(pid) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1394,6 +1625,27 @@ fn pid_alive(pid: u32) -> bool {
         }
         let res = WaitForSingleObject(h, 50);
         CloseHandle(h);
-        res != 0 // WAIT_OBJECT_0 (0) means exited
+        res != 0
+    }
+}
+
+#[cfg(windows)]
+fn terminate_pid_graceful_then_kill(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+        fn TerminateProcess(handle: *mut std::ffi::c_void, exit_code: u32) -> i32;
+        fn WaitForSingleObject(handle: *mut std::ffi::c_void, ms: u32) -> u32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    unsafe {
+        let h = OpenProcess(0x0001 | 0x0010_0000, 0, pid); // PROCESS_TERMINATE | SYNCHRONIZE
+        if !h.is_null() {
+            let _ = TerminateProcess(h, 1);
+            let _ = WaitForSingleObject(h, 5000);
+            CloseHandle(h);
+        }
     }
 }

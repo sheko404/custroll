@@ -309,10 +309,12 @@ pub async fn handle_jsonrpc(
     let id = body.get("id").cloned();
 
     // JSON-RPC notifications have no `id` and expect HTTP 202 with no body
-    if id.is_none() || method.starts_with("notifications/") {
+    let Some(id_val) = id else {
+        return None;
+    };
+    if method.starts_with("notifications/") {
         return None;
     }
-    let id_val = id.unwrap();
 
     match method {
         "initialize" => {
@@ -382,6 +384,50 @@ pub async fn handle_jsonrpc(
             }
         })),
     }
+}
+
+/// Live in-process health check for the MCP JSON-RPC dispatcher (invoked by `/health`).
+pub async fn self_check(state: &Arc<AppState>) -> (bool, String) {
+    if !state.is_mcp_mounted() {
+        return (false, "/mcp routes not mounted".to_string());
+    }
+    let ping_resp = handle_jsonrpc(
+        state,
+        "",
+        "health-check",
+        &state.public_base_url,
+        None,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+    )
+    .await;
+    let ping_ok = ping_resp
+        .as_ref()
+        .and_then(|v| v.get("result"))
+        .map(|r| r.is_object())
+        .unwrap_or(false);
+    if !ping_ok {
+        return (false, "MCP ping check failed".to_string());
+    }
+    let list_resp = handle_jsonrpc(
+        state,
+        "",
+        "health-check",
+        &state.public_base_url,
+        None,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    )
+    .await;
+    let tool_count = list_resp
+        .as_ref()
+        .and_then(|v| v.get("result"))
+        .and_then(|r| r.get("tools"))
+        .and_then(|t| t.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    if tool_count == 0 {
+        return (false, "MCP tools/list returned 0 tools".to_string());
+    }
+    (true, format!("mounted ({tool_count} tools)"))
 }
 
 async fn call_tool(

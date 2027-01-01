@@ -36,6 +36,52 @@ jobs:
         working-directory: server
         run: cargo build --release
 
+      - name: Set up Python 3.12 (black-box E2E test runner only)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install black-box E2E test client dependencies
+        run: pip install httpx websockets
+
+      - name: Run unchanged 2FA & credential separation black-box E2E tests against Rust binary
+        working-directory: server
+        env:
+          CUSTROLL_PAIRING_SECRET: cpair_ci_e2e_secret
+          TEST_BASE_URL: http://127.0.0.1:18765
+          PUBLIC_BASE_URL: http://127.0.0.1:18765
+          AUTO_UPDATE_ENABLED: "0"
+          TWO_FACTOR_GEOIP_ENABLED: "0"
+        run: |
+          rm -f codes.json two_factor.json audit.jsonl audit.jsonl.* last_update_notice.json pending_restart.json bad_commits.json boot_sentinel.json stop_requested.marker
+          ./target/release/custroll-server --host 127.0.0.1 --port 18765 &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID 2>/dev/null || true; wait $SERVER_PID 2>/dev/null || true; rm -f codes.json two_factor.json audit.jsonl audit.jsonl.* last_update_notice.json pending_restart.json bad_commits.json boot_sentinel.json stop_requested.marker' EXIT
+          for i in $(seq 1 40); do
+            if curl -sf http://127.0.0.1:18765/health >/dev/null; then break; fi
+            sleep 0.25
+          done
+          python test_2fa_e2e.py
+
+      - name: Run unchanged bridge REST & MCP black-box E2E tests against Rust binary
+        working-directory: server
+        env:
+          CUSTROLL_PAIRING_SECRET: cpair_ci_bridge_secret
+          TEST_BASE_URL: http://127.0.0.1:18766
+          PUBLIC_BASE_URL: http://127.0.0.1:18766
+          AUTO_UPDATE_ENABLED: "0"
+          TWO_FACTOR_GEOIP_ENABLED: "0"
+        run: |
+          rm -f codes.json two_factor.json audit.jsonl audit.jsonl.* last_update_notice.json pending_restart.json bad_commits.json boot_sentinel.json stop_requested.marker
+          ./target/release/custroll-server --host 127.0.0.1 --port 18766 &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID 2>/dev/null || true; wait $SERVER_PID 2>/dev/null || true; rm -f codes.json two_factor.json audit.jsonl audit.jsonl.* last_update_notice.json pending_restart.json bad_commits.json boot_sentinel.json stop_requested.marker' EXIT
+          for i in $(seq 1 40); do
+            if curl -sf http://127.0.0.1:18766/health >/dev/null; then break; fi
+            sleep 0.25
+          done
+          python test_bridge.py
+
   android-tests:
     name: Android Unit Tests
     runs-on: ubuntu-latest

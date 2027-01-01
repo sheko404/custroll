@@ -63,6 +63,7 @@ async fn test_standalone_real_server_restart_without_supervisor() {
         .env("AUTO_UPDATE_INTERVAL_SECONDS", "3600")
         .env("AUTO_UPDATE_SKIP_BUILD", "1")
         .env("AUTO_UPDATE_RESTART_MODE", "exec")
+        .env("SHUTDOWN_GRACE_SECONDS", "2")
         .env("TWO_FACTOR_GEOIP_ENABLED", "0")
         .env("CUSTROLL_PAIRING_SECRET", "cpair_restart_test_12345")
         .env_remove("INVOCATION_ID")
@@ -108,9 +109,10 @@ async fn test_standalone_real_server_restart_without_supervisor() {
     git(&pusher, &["push", "origin", "main"]);
     let new_commit = git(&pusher, &["rev-parse", "HEAD"]);
 
-    // Trigger immediate update check
+    // Trigger immediate update check (authenticated with server pairing secret)
     let upd_resp: Value = client
         .post(format!("{base}/api/server/update/check"))
+        .header("X-Custroll-Pairing-Secret", "cpair_restart_test_12345")
         .send()
         .await
         .expect("update check request failed")
@@ -179,4 +181,41 @@ async fn test_standalone_real_server_restart_without_supervisor() {
     assert!(verified_notice, "Post-restart verification did not complete cleanly!");
     let clone_head = git(&clone, &["rev-parse", "HEAD"]);
     assert_eq!(clone_head, new_commit);
+}
+
+#[test]
+fn test_deliberate_stop_marker_prevents_restarter_resurrection() {
+    let bin = env!("CARGO_BIN_EXE_custroll-server");
+    let tmp = TempDir::new().unwrap();
+    let sentinel = tmp.path().join("boot_sentinel.json");
+    let stop_marker = tmp.path().join("stop_requested.marker");
+    let port = find_free_port();
+
+    // Write stop_requested.marker BEFORE restarter runs (simulating deliberate user stop)
+    fs::write(&stop_marker, "1700000000\n").unwrap();
+    fs::write(&sentinel, r#"{"commit":"abc","previous_commit":"def"}"#).unwrap();
+
+    let st = Command::new(bin)
+        .args([
+            "--internal-restarter",
+            "0",
+            tmp.path().to_str().unwrap(),
+            sentinel.to_str().unwrap(),
+            stop_marker.to_str().unwrap(),
+            bin,
+            "--",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+        ])
+        .status()
+        .expect("run internal restarter");
+    assert!(st.success());
+    // Stop marker should be consumed and NO server should be listening on `port`
+    assert!(!stop_marker.exists());
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+        "Restarter resurrected server despite deliberate stop marker!"
+    );
 }

@@ -6,14 +6,15 @@ use custroll_server::file_cache::FileRelayCache;
 use custroll_server::mcp::{clean_bidi, format_tree_text, list_tools_payload};
 use custroll_server::self_updater::{parse_port_from_argv, HealthVerdict, ServerAutoUpdater};
 use custroll_server::two_factor::{compute_duration_seconds, TwoFactorManager};
-use custroll_server::AppState;
+use custroll_server::{lock_unpoisoned, read_unpoisoned, safe_prefix, AppState};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
@@ -404,13 +405,275 @@ async fn test_http_health_503_device_ownership_ws_and_updater_probes() {
     assert_eq!(probe_res["rolled_back"], false);
     assert!(upd.load_bad_commits().is_empty());
 
-    // Failed rollback preserves pending_restart.json and does NOT blacklist
+    // Sustained failure (>= 3 consecutive Unhealthy) attempts rollback; if rollback fails,
+    // preserves pending_restart.json and does NOT blacklist.
     let rb_fail = upd
         .verify_post_restart_health_with_probe(Some(|| async { HealthVerdict::Unhealthy }), false)
         .await;
     assert_eq!(rb_fail["status"], "rollback_failed");
     assert!(upd.load_pending_restart().is_some());
     assert!(upd.load_bad_commits().is_empty());
+
+    // 5. Real /health checks: flipping mcp_mounted=false or stopping audit_writer -> 503 naming check
+    fs::write(tmp.path().join("codes.json"), r#"{"_codes":{},"_devices":{}}"#).unwrap();
+    let h_ok2 = client.get(format!("{base}/health")).send().await.unwrap();
+    assert_eq!(h_ok2.status(), 200);
+    let hj2: Value = h_ok2.json().await.unwrap();
+    assert!(hj2["checks"]["mcp_mount"]["detail"]
+        .as_str()
+        .unwrap_or("")
+        .contains("37 tools"));
+
+    state.set_mcp_mounted(false);
+    let h_nomcp = client.get(format!("{base}/health")).send().await.unwrap();
+    assert_eq!(h_nomcp.status(), 503);
+    let nomcp_j: Value = h_nomcp.json().await.unwrap();
+    assert!(nomcp_j["failed_checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x == "mcp_mount"));
+    state.set_mcp_mounted(true);
+
+    state.audit_log.shutdown();
+    let h_noaudit = client.get(format!("{base}/health")).send().await.unwrap();
+    assert_eq!(h_noaudit.status(), 503);
+    let noaudit_j: Value = h_noaudit.json().await.unwrap();
+    assert!(noaudit_j["failed_checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x == "audit_writer"));
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn test_sustained_health_failure_required_and_dirty_tree_protects_work() {
+    // 1. Transient single hiccup followed by Healthy -> passes with NO rollback/blacklist
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let sdir = repo.join("server");
+    fs::create_dir_all(&sdir).unwrap();
+    let git = |args: &[&str]| {
+        let st = Command::new("git").args(args).current_dir(&repo).status().unwrap();
+        assert!(st.success(), "git {:?} failed", args);
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "test@custroll.local"]);
+    git(&["config", "user.name", "Test"]);
+    fs::write(sdir.join("Cargo.toml"), "[package]\nname=\"custroll-server\"\nversion=\"4.0.0\"\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "v4.0.0"]);
+    let c1 = String::from_utf8(Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&repo).output().unwrap().stdout).unwrap().trim().to_string();
+
+    fs::write(sdir.join("Cargo.toml"), "[package]\nname=\"custroll-server\"\nversion=\"4.0.1\"\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "v4.0.1"]);
+    let c2 = String::from_utf8(Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&repo).output().unwrap().stdout).unwrap().trim().to_string();
+
+    let upd = Arc::new(ServerAutoUpdater::for_testing(sdir.clone(), true, 0.5, 2.0, true));
+    let pending = json!({
+        "old_commit": c1,
+        "new_commit": c2,
+        "commit_short": safe_prefix(&c2, 12),
+        "version": "4.0.1",
+        "summary": "v4.0.1",
+        "changed_files": ["server/Cargo.toml"],
+        "restart_triggered": true
+    });
+    upd.save_pending_restart(&pending);
+
+    // 2 hiccups then Healthy -> MUST pass!
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = Arc::clone(&calls);
+    let res_hiccup = upd
+        .verify_post_restart_health_with_probe(
+            Some(move || {
+                let n = calls_c.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n < 2 {
+                        HealthVerdict::Unhealthy
+                    } else {
+                        HealthVerdict::Healthy
+                    }
+                }
+            }),
+            false,
+        )
+        .await;
+    assert_eq!(res_hiccup["status"], "updated_verified");
+    assert!(upd.load_bad_commits().is_empty());
+
+    // 2. Single Unhealthy probe followed by Unreachable until timeout -> NOT sustained -> NO rollback/blacklist
+    upd.save_pending_restart(&pending);
+    let calls2 = Arc::new(AtomicUsize::new(0));
+    let calls2_c = Arc::clone(&calls2);
+    let upd_short = Arc::new(ServerAutoUpdater::for_testing(sdir.clone(), true, 0.5, 0.2, true));
+    let res_transient = upd_short
+        .verify_post_restart_health_with_probe(
+            Some(move || {
+                let n = calls2_c.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        HealthVerdict::Unhealthy
+                    } else {
+                        HealthVerdict::Unreachable
+                    }
+                }
+            }),
+            false,
+        )
+        .await;
+    assert_eq!(res_transient["status"], "health_probe_transient_failure");
+    assert_eq!(res_transient["rolled_back"], false);
+    assert!(upd_short.load_bad_commits().is_empty());
+
+    // 3. Uncommitted local edits MUST NOT be destroyed by automatic rollback (neither updater nor boot_sentinel)!
+    let uncommitted_content = "[package]\nname=\"custroll-server\"\nversion=\"4.0.1-my-uncommitted-work\"\n";
+    fs::write(sdir.join("Cargo.toml"), uncommitted_content).unwrap();
+
+    // 3a. Sustained unhealthy probe in updater refuses dirty rollback
+    upd.save_pending_restart(&pending);
+    let res_dirty = upd
+        .verify_post_restart_health_with_probe(Some(|| async { HealthVerdict::Unhealthy }), false)
+        .await;
+    assert_eq!(res_dirty["status"], "rollback_skipped_dirty_tree");
+    assert_eq!(res_dirty["rolled_back"], false);
+    assert_eq!(fs::read_to_string(sdir.join("Cargo.toml")).unwrap(), uncommitted_content);
+    assert!(upd.load_bad_commits().is_empty());
+
+    // 3b. Boot sentinel crash rollback also refuses dirty rollback and preserves uncommitted file
+    fs::write(
+        sdir.join("boot_sentinel.json"),
+        json!({"commit": c2, "previous_commit": c1, "pid": 99999}).to_string(),
+    )
+    .unwrap();
+    let bs_res = boot_sentinel::check_and_mark_boot(&sdir);
+    assert!(!bs_res.rolled_back);
+    assert_eq!(bs_res.status, "rollback_skipped_dirty_tree");
+    assert_eq!(fs::read_to_string(sdir.join("Cargo.toml")).unwrap(), uncommitted_content);
+    assert!(upd.load_bad_commits().is_empty());
+}
+
+#[tokio::test]
+async fn test_update_controls_blocked_from_browsers_and_bad_requests_cannot_break_server() {
+    let tmp = TempDir::new().unwrap();
+    let (base, _state, handle) = spawn_test_server(tmp.path()).await;
+    let client = reqwest::Client::new();
+
+    // 1. Browser / website Origin, Sec-Fetch-Site, Referer, Proxy, and DNS-rebinding Host headers all blocked
+    let r_origin = client
+        .get(format!("{base}/api/server/update/status"))
+        .header("Origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_origin.status(), 403);
+    assert!(r_origin.headers().get("access-control-allow-origin").is_none());
+
+    let r_fetch = client
+        .post(format!("{base}/api/server/update/check"))
+        .header("Sec-Fetch-Site", "cross-site")
+        .header("X-Custroll-Pairing-Secret", "cpair_rust_unit_secret_12345")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_fetch.status(), 403);
+    assert!(r_fetch.headers().get("access-control-allow-origin").is_none());
+
+    let r_ref = client
+        .delete(format!("{base}/api/server/update/bad-commits"))
+        .header("Referer", "https://evil.example/attack.html")
+        .header("X-Custroll-Pairing-Secret", "cpair_rust_unit_secret_12345")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ref.status(), 403);
+
+    let r_xff = client
+        .post(format!("{base}/api/server/update/check"))
+        .header("X-Forwarded-For", "203.0.113.55")
+        .header("X-Custroll-Pairing-Secret", "cpair_rust_unit_secret_12345")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_xff.status(), 403);
+
+    let r_rebind = client
+        .get(format!("{base}/api/server/update/status"))
+        .header("Host", "evil.example:8765")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_rebind.status(), 403);
+
+    // Without pairing secret, mutating update endpoints require auth (401)
+    let r_nosec = client
+        .post(format!("{base}/api/server/update/check"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_nosec.status(), 401);
+
+    // Legitimate local admin CLI (loopback, no browser headers, with pairing secret) succeeds without CORS
+    let r_ok = client
+        .delete(format!("{base}/api/server/update/bad-commits"))
+        .header("X-Custroll-Pairing-Secret", "cpair_rust_unit_secret_12345")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), 200);
+    assert!(r_ok.headers().get("access-control-allow-origin").is_none());
+    assert_eq!(
+        r_ok.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    // 2. Malformed raw multi-byte UTF-8 Authorization header over raw TCP must NOT panic or break server
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let addr_str = base.trim_start_matches("http://");
+        let mut s = tokio::net::TcpStream::connect(addr_str).await.unwrap();
+        let raw_req = format!("GET /api/devices HTTP/1.1\r\nHost: {addr_str}\r\nAuthorization: 🦀🦀🦀🦀🦀\r\nConnection: close\r\n\r\n");
+        s.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 512];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(3), s.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let resp_head = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            resp_head.contains(" 401 ") || resp_head.contains(" 400 "),
+            "Unexpected raw UTF-8 response: {resp_head}"
+        );
+    }
+    assert_eq!(safe_prefix("🦀🦀🦀", 2), "🦀🦀");
+
+    // 3. Poisoned Mutex & RwLock recover cleanly without permanently breaking callers
+    let m = Arc::new(Mutex::new(42));
+    let m2 = Arc::clone(&m);
+    let _ = std::thread::spawn(move || {
+        let _g = m2.lock().unwrap();
+        panic!("simulated panic while holding mutex");
+    })
+    .join();
+    assert!(m.is_poisoned());
+    assert_eq!(*lock_unpoisoned(&m), 42);
+
+    let rw = Arc::new(RwLock::new("ok"));
+    let rw2 = Arc::clone(&rw);
+    let _ = std::thread::spawn(move || {
+        let _g = rw2.write().unwrap();
+        panic!("simulated panic while holding rwlock");
+    })
+    .join();
+    assert!(rw.is_poisoned());
+    assert_eq!(*read_unpoisoned(&rw), "ok");
+
+    // Server still healthy after all malformed requests
+    let h = client.get(format!("{base}/health")).send().await.unwrap();
+    assert_eq!(h.status(), 200);
 
     handle.abort();
 }

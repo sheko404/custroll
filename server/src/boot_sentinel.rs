@@ -2,9 +2,10 @@
 //! Runs at startup before server initialization: if `boot_sentinel.json` still
 //! exists from a prior auto-update boot that crashed before serving a healthy
 //! `/health` response, automatically runs `git reset --hard <previous_commit>`
-//! (and restores any previous compiled binary backup if present).
+//! ONLY IF the tracked working tree is clean (never destroys uncommitted work).
 
 use crate::auth::{atomic_write_string_0600, now_secs_i64};
+use crate::safe_prefix;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -45,6 +46,23 @@ fn git_output(cwd: &Path, args: &[&str]) -> (i32, String, String) {
         ),
         Err(e) => (1, String::new(), e.to_string()),
     }
+}
+
+/// Return any modified or staged tracked files (empty if tracked tree is clean).
+/// Untracked runtime files (.env, codes.json, audit.jsonl, etc.) are excluded.
+pub fn dirty_tracked_files_sync(repo_root: &Path) -> Vec<String> {
+    let (rc, out, _) = git_output(
+        repo_root,
+        &["status", "--porcelain", "--untracked-files=no"],
+    );
+    if rc != 0 {
+        // Conservatively treat git status failure as non-clean so we never wipe work blindly
+        return vec!["(git status failed)".to_string()];
+    }
+    out.lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
 }
 
 pub fn load_bad_commits(bad_path: &Path) -> Vec<String> {
@@ -153,9 +171,28 @@ pub fn check_and_mark_boot(server_dir: &Path) -> BootSentinelResult {
             && (head_commit.is_empty() || head_commit == sent_commit)
             && !bad_set.contains(&sent_commit)
         {
+            // NEVER destroy uncommitted local edits to tracked files!
+            let dirty = dirty_tracked_files_sync(root);
+            if !dirty.is_empty() {
+                let detail = dirty.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
+                let err_msg = format!(
+                    "Refusing automatic boot-crash rollback ({} -> {}) because tracked files have uncommitted changes ({detail}). Commit, stash, or revert your changes first.",
+                    safe_prefix(&sent_commit, 12),
+                    safe_prefix(&prev_commit, 12),
+                );
+                println!("[CUSTROLL BOOT-SENTINEL] {err_msg}");
+                return BootSentinelResult {
+                    rolled_back: false,
+                    status: "rollback_skipped_dirty_tree".to_string(),
+                    commit: Some(head_commit),
+                    failed_commit: Some(sent_commit),
+                    restored_commit: None,
+                    error: Some(err_msg),
+                };
+            }
+
             let (rc_rb, _, rb_err) = git_output(root, &["reset", "--hard", &prev_commit]);
             if rc_rb == 0 {
-                // Restore backup binary if self_updater staged one
                 restore_backup_binary(server_dir);
                 record_bad_commit(&bad_path, &sent_commit);
                 let _ = fs::remove_file(&pending_path);
@@ -171,14 +208,14 @@ pub fn check_and_mark_boot(server_dir: &Path) -> BootSentinelResult {
                 };
                 println!(
                     "[CUSTROLL BOOT-SENTINEL] Previous boot crashed before healthy /health response; automatically rolled back {} -> {}.",
-                    &sent_commit[..sent_commit.len().min(12)],
-                    &prev_commit[..prev_commit.len().min(12)]
+                    safe_prefix(&sent_commit, 12),
+                    safe_prefix(&prev_commit, 12)
                 );
             } else {
                 println!(
                     "[CUSTROLL BOOT-SENTINEL] Failed to roll back {} -> {}: {}",
-                    &sent_commit[..sent_commit.len().min(12)],
-                    &prev_commit[..prev_commit.len().min(12)],
+                    safe_prefix(&sent_commit, 12),
+                    safe_prefix(&prev_commit, 12),
                     rb_err
                 );
                 return BootSentinelResult {
@@ -242,7 +279,6 @@ pub fn restore_backup_binary(server_dir: &Path) -> bool {
         if let Some(parent) = release_bin.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        // On Unix, atomic rename replaces running binary cleanly; on Windows copy to staging or overwrite if unlocked.
         if fs::copy(&backup, &release_bin).is_ok() {
             return true;
         }
@@ -256,4 +292,13 @@ pub fn clear_boot_sentinel(server_dir: &Path) -> bool {
         return false;
     }
     fs::remove_file(&sentinel_path).is_ok()
+}
+
+pub fn write_stop_marker(server_dir: &Path) {
+    let p = server_dir.join("stop_requested.marker");
+    let _ = atomic_write_string_0600(&p, &format!("{}\n", now_secs_i64()));
+}
+
+pub fn clear_stop_marker(server_dir: &Path) {
+    let _ = fs::remove_file(server_dir.join("stop_requested.marker"));
 }

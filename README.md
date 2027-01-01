@@ -113,8 +113,8 @@ No private third-party server is hardcoded anywhere in Custroll. You host your o
   - **Updater state files & recovery**:
     - `server/pending_restart.json` — tracks an update that has been pulled and is awaiting command drain or post-restart `/health` verification (cleared automatically once healthy or after a successful rollback).
     - `server/boot_sentinel.json` — written before app startup and cleared on the first healthy `/health` response so a commit that crashes before reaching `lifespan` rolls back automatically on the next boot.
-    - `server/bad_commits.json` — lists commits that were rolled back after failing boot or `/health` checks so the updater does not loop on the same broken commit. If a transient failure blacklisted a good commit, clear it from localhost with `curl -X DELETE http://127.0.0.1:8765/api/server/update/bad-commits` (optionally `?commit=<sha_prefix>`) or delete `server/bad_commits.json`.
-  - Live auto-update status (including `pending_restart`, `bad_commits`, `bound_port`, and `health_check_url`) is exposed in `GET /health` and `GET /api/server/update/status`, and local administrators can trigger an immediate check via `POST http://127.0.0.1:8765/api/server/update/check`.
+    - `server/bad_commits.json` — lists commits that were rolled back after failing boot or sustained `/health` checks so the updater does not loop on the same broken commit. If a transient failure blacklisted a good commit, clear it from localhost with `curl -X DELETE -H "X-Custroll-Pairing-Secret: $CUSTROLL_PAIRING_SECRET" http://127.0.0.1:8765/api/server/update/bad-commits` (optionally `?commit=<sha_prefix>`) or delete `server/bad_commits.json`.
+  - Live auto-update status (including `pending_restart`, `bad_commits`, `bound_port`, and `health_check_url`) is exposed in `GET /health` and localhost-only `GET /api/server/update/status`, and local administrators can trigger an immediate check via `curl -X POST -H "X-Custroll-Pairing-Secret: $CUSTROLL_PAIRING_SECRET" http://127.0.0.1:8765/api/server/update/check` (browser origins, reverse-proxied requests, and non-loopback `Host` headers are rejected).
 
 ---
 

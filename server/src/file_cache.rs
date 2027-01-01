@@ -5,6 +5,7 @@
 //! - Auto-expires items after 5 minutes if never fetched.
 
 use crate::auth::now_secs_f64;
+use crate::lock_unpoisoned;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -102,7 +103,7 @@ impl FileRelayCache {
         mime_type: &str,
     ) -> std::io::Result<CachedFile> {
         let _ = fs::create_dir_all(&self.cache_dir);
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_unpoisoned(&self.inner);
         Self::cleanup_locked(&mut inner);
         let file_id = Uuid::new_v4().simple().to_string();
         let safe_name = Self::safe_filename(filename);
@@ -126,7 +127,7 @@ impl FileRelayCache {
     }
 
     pub fn pop_for_owner(&self, file_id: &str, owner_code: &str) -> Option<(CachedFile, Vec<u8>)> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_unpoisoned(&self.inner);
         Self::cleanup_locked(&mut inner);
         let matches = inner
             .files
@@ -144,7 +145,7 @@ impl FileRelayCache {
     }
 
     pub fn reserve_pull(&self, owner_code: &str) -> String {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_unpoisoned(&self.inner);
         Self::cleanup_locked(&mut inner);
         let transfer_id = Uuid::new_v4().simple().to_string();
         inner.pull_reservations.insert(
@@ -166,7 +167,7 @@ impl FileRelayCache {
         mime_type: &str,
     ) -> Option<CachedFile> {
         let _ = fs::create_dir_all(&self.cache_dir);
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_unpoisoned(&self.inner);
         Self::cleanup_locked(&mut inner);
         let valid = inner
             .pull_reservations
@@ -198,7 +199,7 @@ impl FileRelayCache {
     }
 
     pub fn delete(&self, file_id: &str) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_unpoisoned(&self.inner);
         inner.pull_reservations.remove(file_id);
         if let Some(item) = inner.files.remove(file_id) {
             let _ = fs::remove_file(&item.path);

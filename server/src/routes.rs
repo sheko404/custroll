@@ -25,6 +25,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::mpsc;
+use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::cors::{Any, CorsLayer};
 use uuid::Uuid;
 
@@ -83,11 +84,101 @@ fn header_str(headers: &HeaderMap, name: &str) -> String {
 
 fn extract_bearer(headers: &HeaderMap) -> String {
     let auth = header_str(headers, "authorization");
-    if auth.len() >= 7 && auth[..7].eq_ignore_ascii_case("bearer ") {
-        auth[7..].trim().to_string()
-    } else {
-        String::new()
+    if let Some(prefix) = auth.get(..7) {
+        if prefix.eq_ignore_ascii_case("bearer ") {
+            return auth.get(7..).unwrap_or("").trim().to_string();
+        }
     }
+    String::new()
+}
+
+fn is_loopback_host_header(host: &str) -> bool {
+    let h = host.trim().to_lowercase();
+    if h.is_empty() {
+        return true;
+    }
+    if h == "localhost" || h == "127.0.0.1" || h == "[::1]" || h == "::1" {
+        return true;
+    }
+    if let Some(rest) = h.strip_prefix("127.0.0.1:") {
+        return rest.parse::<u16>().is_ok();
+    }
+    if let Some(rest) = h.strip_prefix("localhost:") {
+        return rest.parse::<u16>().is_ok();
+    }
+    if let Some(rest) = h.strip_prefix("[::1]:") {
+        return rest.parse::<u16>().is_ok();
+    }
+    false
+}
+
+/// Strict local-admin guard for `/api/server/update/*`:
+/// - Must connect from loopback TCP peer (`127.0.0.1` / `::1`)
+/// - Must NOT carry reverse-proxy forwarding headers (`X-Forwarded-For`, `X-Real-IP`, `Forwarded`)
+/// - Must NOT carry browser origin/fetch/referer headers (`Origin`, `Sec-Fetch-*`, `Referer`)
+/// - Must carry a loopback `Host` header (blocks DNS rebinding)
+/// - Mutating endpoints additionally require the server pairing secret (`X-Custroll-Pairing-Secret`
+///   or `Authorization: Bearer <pairing_secret>`) so even a header-stripping browser cannot invoke them.
+fn require_local_admin_request(
+    state: &AppState,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    require_secret: bool,
+) -> Result<(), Response> {
+    if !is_loopback_host(&peer.ip().to_string()) {
+        return Err(json_err(
+            StatusCode::FORBIDDEN,
+            json!({"detail": "Server update controls are only permitted from localhost."}),
+        ));
+    }
+    for proxy_hdr in ["x-forwarded-for", "x-real-ip", "forwarded"] {
+        if headers.contains_key(proxy_hdr) {
+            return Err(json_err(
+                StatusCode::FORBIDDEN,
+                json!({"detail": "Server update controls cannot be accessed through a reverse proxy."}),
+            ));
+        }
+    }
+    for browser_hdr in [
+        "origin",
+        "referer",
+        "sec-fetch-site",
+        "sec-fetch-mode",
+        "sec-fetch-dest",
+    ] {
+        if headers.contains_key(browser_hdr) {
+            return Err(json_err(
+                StatusCode::FORBIDDEN,
+                json!({"detail": "Browser requests are not permitted to access server update controls."}),
+            ));
+        }
+    }
+    let host_hdr = header_str(headers, "host");
+    if !is_loopback_host_header(&host_hdr) {
+        return Err(json_err(
+            StatusCode::FORBIDDEN,
+            json!({"detail": "Server update controls require a loopback Host header."}),
+        ));
+    }
+    if require_secret {
+        let provided = extract_pairing_secret(headers);
+        if !state.code_store.verify_pairing_secret(&provided) {
+            return Err(json_err(
+                StatusCode::UNAUTHORIZED,
+                json!({"detail": "Server pairing secret required (X-Custroll-Pairing-Secret or Authorization: Bearer <pairing_secret>)."}),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn no_store_admin_json(val: Value) -> Response {
+    let mut resp = Json(val).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("Origin"));
+    resp
 }
 
 fn extract_code(headers: &HeaderMap) -> String {
@@ -484,7 +575,30 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             HeaderName::from_static("mcp-session-id"),
         ]);
 
-    Router::new()
+    let panic_layer = CatchPanicLayer::custom(|_err: Box<dyn std::any::Any + Send + 'static>| {
+        tracing::error!("Caught panic inside HTTP request handler; isolating failure to this request.");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "ok": false,
+                "error": {
+                    "code": "internal_error",
+                    "message": "Internal server error"
+                }
+            })),
+        )
+            .into_response()
+    });
+
+    // Server update control routes live OUTSIDE CorsLayer so browsers NEVER receive CORS
+    // approval or preflight permission for admin update endpoints.
+    let local_admin_router = Router::new()
+        .route("/api/server/update/status", get(api_server_update_status))
+        .route("/api/server/update/check", post(api_server_update_check))
+        .route("/api/server/update/bad-commits", delete(api_server_clear_bad_commits))
+        .with_state(Arc::clone(&state));
+
+    let public_api_router = Router::new()
         // WebSocket & ticket
         .route("/api/ws/ticket", post(api_issue_ws_ticket))
         .route("/ws/device", get(ws_device))
@@ -501,11 +615,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/2fa/clear", post(api_clear_2fa_rules))
         .route("/api/2fa/status", get(api_2fa_status))
         .route("/api/audit", get(api_get_audit_log))
-        // Health & Server Auto-Updater
+        // Health
         .route("/health", get(api_health))
-        .route("/api/server/update/status", get(api_server_update_status))
-        .route("/api/server/update/check", post(api_server_update_check))
-        .route("/api/server/update/bad-commits", delete(api_server_clear_bad_commits))
         // HTML UI, Guide, Downloads & Version
         .route("/", get(landing_page))
         .route("/control", get(control_ui))
@@ -566,9 +677,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/call/audio", post(api_call_audio))
         .route("/api/calls", get(api_list_calls))
         .route("/api/calls/:call_id", delete(api_cancel_call))
-        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(cors)
-        .with_state(state)
+        .with_state(Arc::clone(&state));
+
+    state.set_mcp_mounted(true);
+
+    Router::new()
+        .merge(local_admin_router)
+        .merge(public_api_router)
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(panic_layer)
 }
 
 // ---------------------------------------------------------------------------
@@ -1188,20 +1306,20 @@ async fn api_get_audit_log(
 // Health & Auto-Updater Endpoints
 // ---------------------------------------------------------------------------
 
-pub async fn evaluate_health_checks(state: &AppState) -> (bool, Value) {
+pub async fn evaluate_health_checks(state: &Arc<AppState>) -> (bool, Value) {
     let (codes_ok, codes_msg) = state.code_store.check_storage_health();
     let audit_ok = state.audit_log.is_alive();
     let (updater_ok, updater_msg) = state.updater.is_healthy();
     let hub_ok = state.hub.ping_health(1.0).await;
-    let mcp_ok = true; // Mounted directly in axum Router at /mcp and /mcp/
+    let (mcp_ok, mcp_msg) = mcp::self_check(state).await;
 
     let all_ok = codes_ok && audit_ok && updater_ok && hub_ok && mcp_ok;
     let checks = json!({
         "codes_store": {"ok": codes_ok, "detail": codes_msg},
-        "audit_writer": {"ok": audit_ok, "detail": if audit_ok { "alive" } else { "writer thread not alive" }},
+        "audit_writer": {"ok": audit_ok, "detail": if audit_ok { "alive" } else { "writer thread not alive or unresponsive" }},
         "updater_task": {"ok": updater_ok, "detail": updater_msg},
         "device_hub": {"ok": hub_ok, "detail": if hub_ok { "responsive" } else { "hub lock unresponsive" }},
-        "mcp_mount": {"ok": mcp_ok, "detail": "mounted"},
+        "mcp_mount": {"ok": mcp_ok, "detail": mcp_msg},
     });
     (all_ok, checks)
 }
@@ -1246,25 +1364,30 @@ async fn api_health(State(state): State<Arc<AppState>>) -> Response {
     )
 }
 
-async fn api_server_update_status(State(state): State<Arc<AppState>>) -> Response {
+async fn api_server_update_status(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = require_local_admin_request(&state, peer, &headers, false) {
+        return r;
+    }
     let mut st = state.updater.status();
     if let Some(obj) = st.as_object_mut() {
         obj.insert("ok".to_string(), json!(true));
     }
-    Json(st).into_response()
+    no_store_admin_json(st)
 }
 
 async fn api_server_update_check(
     State(state): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
 ) -> Response {
-    if !is_loopback_host(&peer.ip().to_string()) {
-        return json_err(
-            StatusCode::FORBIDDEN,
-            json!({"detail": "Manual server update checks are only permitted from localhost."}),
-        );
+    if let Err(r) = require_local_admin_request(&state, peer, &headers, true) {
+        return r;
     }
-    Json(state.updater.check_and_update(true).await).into_response()
+    no_store_admin_json(state.updater.check_and_update(true).await)
 }
 
 #[derive(Deserialize, Default)]
@@ -1276,17 +1399,15 @@ struct ClearBadQuery {
 async fn api_server_clear_bad_commits(
     State(state): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(q): Query<ClearBadQuery>,
 ) -> Response {
-    if !is_loopback_host(&peer.ip().to_string()) {
-        return json_err(
-            StatusCode::FORBIDDEN,
-            json!({"detail": "Clearing bad commits is only permitted from localhost."}),
-        );
+    if let Err(r) = require_local_admin_request(&state, peer, &headers, true) {
+        return r;
     }
     let cleared = state.updater.clear_bad_commits(&q.commit);
     let remaining: Vec<String> = state.updater.load_bad_commits().into_iter().collect();
-    Json(json!({"ok": true, "cleared": cleared, "remaining": remaining})).into_response()
+    no_store_admin_json(json!({"ok": true, "cleared": cleared, "remaining": remaining}))
 }
 
 // ---------------------------------------------------------------------------

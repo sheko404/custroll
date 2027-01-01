@@ -8,6 +8,7 @@ server/last_update_notice.json
 server/pending_restart.json
 server/bad_commits.json
 server/boot_sentinel.json
+server/stop_requested.marker
 server/version.json
 server/windows_version.json
 server/target/

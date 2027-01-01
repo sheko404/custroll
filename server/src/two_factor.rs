@@ -9,6 +9,7 @@
 
 use crate::auth::{atomic_write_string_0600, now_secs_f64, now_secs_i64};
 use crate::device_hub::{DeviceHub, HubError};
+use crate::lock_unpoisoned;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -338,7 +339,7 @@ impl TwoFactorManager {
         let Some(obj) = val.as_object() else {
             return;
         };
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_unpoisoned(&self.inner);
         if let Some(ec) = obj.get("enabled_codes").and_then(|v| v.as_object()) {
             for (k, v) in ec {
                 inner
@@ -447,7 +448,7 @@ impl TwoFactorManager {
     }
 
     pub fn set_enabled(&self, owner_code: &str, enabled: bool, device_id: Option<&str>) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_unpoisoned(&self.inner);
         if let Some(did) = device_id.filter(|s| !s.is_empty()) {
             inner
                 .enabled_devices
@@ -472,7 +473,7 @@ impl TwoFactorManager {
     }
 
     pub fn is_enabled(&self, owner_code: &str, device_id: Option<&str>) -> bool {
-        let inner = self.inner.lock().unwrap();
+        let inner = lock_unpoisoned(&self.inner);
         if let Some(did) = device_id.filter(|s| !s.is_empty()) {
             let dk = Self::dev_key(owner_code, did);
             if let Some(&v) = inner.enabled_devices.get(&dk) {
@@ -483,7 +484,7 @@ impl TwoFactorManager {
     }
 
     pub fn get_active_rule(&self, owner_code: &str, client_ip: &str) -> Option<ApprovalRule> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_unpoisoned(&self.inner);
         self.prune_expired_locked(&mut inner, owner_code);
         let rule = inner.rules.get(owner_code)?.get(client_ip)?.clone();
         if rule.expires_at <= now_secs_f64() {
@@ -525,7 +526,7 @@ impl TwoFactorManager {
                 clean_agent_name(agent_name)
             },
         };
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_unpoisoned(&self.inner);
         inner
             .rules
             .entry(owner_code.to_string())
@@ -563,7 +564,7 @@ impl TwoFactorManager {
                 clean_agent_name(agent_name)
             },
         };
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_unpoisoned(&self.inner);
         inner
             .rules
             .entry(owner_code.to_string())
@@ -574,7 +575,7 @@ impl TwoFactorManager {
     }
 
     pub fn revoke_rule(&self, owner_code: &str, rule_key: &str) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_unpoisoned(&self.inner);
         self.prune_expired_locked(&mut inner, owner_code);
         let target = rule_key.trim();
         if target.is_empty() {
@@ -605,20 +606,20 @@ impl TwoFactorManager {
     }
 
     pub fn clear_rules(&self, owner_code: &str) -> usize {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_unpoisoned(&self.inner);
         let count = inner.rules.remove(owner_code).map(|m| m.len()).unwrap_or(0);
         self.save_locked(&inner);
         count
     }
 
     pub fn list_rules(&self, owner_code: &str) -> HashMap<String, ApprovalRule> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_unpoisoned(&self.inner);
         self.prune_expired_locked(&mut inner, owner_code);
         inner.rules.get(owner_code).cloned().unwrap_or_default()
     }
 
     pub fn on_code_rotated(&self, old_code: &str, new_code: &str) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_unpoisoned(&self.inner);
         let was_enabled = inner.enabled_codes.remove(old_code).unwrap_or(false);
         let prefix = format!("{old_code}::");
         let moved: Vec<(String, bool)> = inner
@@ -664,7 +665,7 @@ impl TwoFactorManager {
     }
 
     pub fn cancel_for_device(&self, owner_code: &str, device_id: &str) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_unpoisoned(&self.inner);
         let ids: Vec<String> = inner
             .challenges
             .values()
@@ -687,7 +688,7 @@ impl TwoFactorManager {
     }
 
     pub fn on_device_revoked(&self, owner_code: &str, device_id: &str) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_unpoisoned(&self.inner);
         if !owner_code.is_empty() {
             inner
                 .enabled_devices
@@ -725,8 +726,11 @@ impl TwoFactorManager {
         if ip_str.is_empty() || ip_str == "unknown" {
             return "Unknown location".to_string();
         }
-        if ip_str.to_lowercase().starts_with("::ffff:") {
-            ip_str = ip_str[7..].to_string();
+        if let Some(rest) = ip_str
+            .strip_prefix("::ffff:")
+            .or_else(|| ip_str.strip_prefix("::FFFF:"))
+        {
+            ip_str = rest.to_string();
         }
         match ip_str.parse::<IpAddr>() {
             Ok(addr) => {
@@ -756,7 +760,7 @@ impl TwoFactorManager {
 
         let now = now_secs_f64();
         {
-            let inner = self.inner.lock().unwrap();
+            let inner = lock_unpoisoned(&self.inner);
             if let Some((ts, loc)) = inner.geo_cache.get(&ip_str) {
                 if now - *ts < 3600.0 {
                     return loc.clone();
@@ -807,9 +811,7 @@ impl TwoFactorManager {
             }
         }
 
-        self.inner
-            .lock()
-            .unwrap()
+        lock_unpoisoned(&self.inner)
             .geo_cache
             .insert(ip_str, (now, location.clone()));
         location
@@ -839,7 +841,7 @@ impl TwoFactorManager {
         }
 
         let removed = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = lock_unpoisoned(&self.inner);
             let valid = inner
                 .challenges
                 .get(challenge_id)
@@ -848,7 +850,9 @@ impl TwoFactorManager {
             if !valid {
                 return json!({"ok": false, "error": "Challenge not found or already expired."});
             }
-            let ch = inner.challenges.remove(challenge_id).unwrap();
+            let Some(ch) = inner.challenges.remove(challenge_id) else {
+                return json!({"ok": false, "error": "Challenge not found or already expired."});
+            };
             inner.challenges_by_request_key.remove(&ch.request_key);
             ch
         };
@@ -996,7 +1000,7 @@ impl TwoFactorManager {
         });
 
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = lock_unpoisoned(&self.inner);
             inner.challenges.insert(
                 challenge_id.clone(),
                 PendingChallenge {
@@ -1016,7 +1020,7 @@ impl TwoFactorManager {
         }
 
         if let Err(e) = sess.send_json(&ws_payload) {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = lock_unpoisoned(&self.inner);
             inner.challenges.remove(&challenge_id);
             inner.challenges_by_request_key.remove(&req_key);
             return Err(TwoFactorError::new(
@@ -1041,7 +1045,7 @@ impl TwoFactorManager {
             },
             Err(_) => {
                 let existed = {
-                    let mut inner = self.inner.lock().unwrap();
+                    let mut inner = lock_unpoisoned(&self.inner);
                     inner.challenges_by_request_key.remove(&req_key);
                     inner.challenges.remove(&challenge_id).is_some()
                 };

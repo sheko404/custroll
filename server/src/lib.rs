@@ -18,10 +18,39 @@ use crate::self_updater::ServerAutoUpdater;
 use crate::two_factor::TwoFactorManager;
 use axum::Router;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tokio::sync::Notify;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Acquire a `std::sync::Mutex` without propagating poison from any earlier panic.
+/// One panicking request must never permanently brick a subsystem until restart.
+#[inline]
+pub fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Acquire a `std::sync::RwLock` read guard without propagating poison.
+#[inline]
+pub fn read_unpoisoned<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    rw.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Acquire a `std::sync::RwLock` write guard without propagating poison.
+#[inline]
+pub fn write_unpoisoned<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    rw.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// UTF-8 char-boundary-safe prefix slice (never panics on multi-byte characters).
+#[inline]
+pub fn safe_prefix(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
 
 pub struct AppState {
     pub server_dir: PathBuf,
@@ -37,6 +66,8 @@ pub struct AppState {
     pub call_scheduler: Arc<CallScheduler>,
     pub updater: Arc<ServerAutoUpdater>,
     pub shutdown_notify: Arc<Notify>,
+    pub restart_requested: Arc<AtomicBool>,
+    mcp_mounted: AtomicBool,
 }
 
 impl AppState {
@@ -74,11 +105,13 @@ impl AppState {
         let call_scheduler = Arc::new(CallScheduler::new());
         let updater = Arc::new(ServerAutoUpdater::from_env(server_dir.clone()));
         let shutdown_notify = Arc::new(Notify::new());
+        let restart_requested = Arc::new(AtomicBool::new(false));
 
         updater.configure(
             Arc::clone(&hub),
             Arc::clone(&audit_log),
             Arc::clone(&shutdown_notify),
+            Arc::clone(&restart_requested),
         );
 
         Arc::new(Self {
@@ -95,7 +128,17 @@ impl AppState {
             call_scheduler,
             updater,
             shutdown_notify,
+            restart_requested,
+            mcp_mounted: AtomicBool::new(false),
         })
+    }
+
+    pub fn set_mcp_mounted(&self, mounted: bool) {
+        self.mcp_mounted.store(mounted, Ordering::SeqCst);
+    }
+
+    pub fn is_mcp_mounted(&self) -> bool {
+        self.mcp_mounted.load(Ordering::SeqCst)
     }
 
     pub fn build_router(self: &Arc<Self>) -> Router {

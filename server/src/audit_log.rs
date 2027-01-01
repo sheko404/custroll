@@ -5,6 +5,7 @@
 //! - Dedicated background writer thread so async HTTP/WS paths never block on disk I/O.
 
 use crate::auth::{hash_secret, set_file_mode_0600};
+use crate::lock_unpoisoned;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -85,7 +86,7 @@ impl AuditLog {
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         WriterMsg::Line(line) => {
-                            let _g = thread_lock.lock().unwrap();
+                            let _g = lock_unpoisoned(&thread_lock);
                             let _ = write_line_locked(&thread_path, max_b, backups, &line);
                         }
                         WriterMsg::Flush(ack) => {
@@ -111,24 +112,26 @@ impl AuditLog {
     }
 
     pub fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::SeqCst)
+        if !self.alive.load(Ordering::SeqCst) {
+            return false;
+        }
+        // Actively verify the background writer thread is actually pumping its queue
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let sent = lock_unpoisoned(&self.tx).send(WriterMsg::Flush(ack_tx)).is_ok();
+        sent && ack_rx.recv_timeout(Duration::from_millis(500)).is_ok()
     }
 
     pub fn flush(&self) {
         let (ack_tx, ack_rx) = mpsc::channel();
-        if let Ok(guard) = self.tx.lock() {
-            if guard.send(WriterMsg::Flush(ack_tx)).is_ok() {
-                let _ = ack_rx.recv_timeout(Duration::from_secs(5));
-            }
+        if lock_unpoisoned(&self.tx).send(WriterMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(5));
         }
     }
 
     pub fn shutdown(&self) {
         let (ack_tx, ack_rx) = mpsc::channel();
-        if let Ok(guard) = self.tx.lock() {
-            if guard.send(WriterMsg::Shutdown(ack_tx)).is_ok() {
-                let _ = ack_rx.recv_timeout(Duration::from_secs(5));
-            }
+        if lock_unpoisoned(&self.tx).send(WriterMsg::Shutdown(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(5));
         }
     }
 
@@ -182,9 +185,7 @@ impl AuditLog {
         };
         if let Ok(mut line) = serde_json::to_string(&entry) {
             line.push('\n');
-            if let Ok(guard) = self.tx.lock() {
-                let _ = guard.send(WriterMsg::Line(line));
-            }
+            let _ = lock_unpoisoned(&self.tx).send(WriterMsg::Line(line));
         }
         entry
     }
@@ -213,7 +214,7 @@ impl AuditLog {
             hash_owner(owner_code)
         };
         let mut results = Vec::new();
-        let _guard = self.io_lock.lock().unwrap();
+        let _guard = lock_unpoisoned(&self.io_lock);
         for fpath in self.iter_files_newest_first() {
             if results.len() >= cap {
                 break;

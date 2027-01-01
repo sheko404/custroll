@@ -4,6 +4,7 @@
 use crate::auth::now_secs_f64;
 use crate::device_hub::DeviceHub;
 use crate::file_cache::FileRelayCache;
+use crate::lock_unpoisoned;
 use chrono::{DateTime, NaiveDateTime};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -156,7 +157,7 @@ impl CallScheduler {
     }
 
     pub fn list_for_owner(&self, owner_code: &str) -> Vec<CallEntryView> {
-        let calls = self.calls.lock().unwrap();
+        let calls = lock_unpoisoned(&self.calls);
         let mut items: Vec<CallEntryView> = calls
             .values()
             .filter(|e| e.owner_code == owner_code)
@@ -196,7 +197,7 @@ impl CallScheduler {
             task: None,
         };
         let view = entry.to_view();
-        let mut calls = self.calls.lock().unwrap();
+        let mut calls = lock_unpoisoned(&self.calls);
         calls.insert(call_id.to_string(), entry);
         Self::trim_owner_history_locked(&mut calls, owner_code);
         view
@@ -246,7 +247,7 @@ impl CallScheduler {
         };
         let view = entry.to_view();
         {
-            let mut calls = self.calls.lock().unwrap();
+            let mut calls = lock_unpoisoned(&self.calls);
             calls.insert(call_id.clone(), entry);
         }
 
@@ -257,7 +258,7 @@ impl CallScheduler {
                 tokio::time::sleep(Duration::from_secs_f64(args.delay_seconds)).await;
             }
             {
-                let mut calls = sched.calls.lock().unwrap();
+                let mut calls = lock_unpoisoned(&sched.calls);
                 if let Some(e) = calls.get_mut(&cid_clone) {
                     if e.status == "cancelled" {
                         return;
@@ -319,7 +320,7 @@ impl CallScheduler {
                 file_cache.delete(&cid);
             }
 
-            let mut calls = sched.calls.lock().unwrap();
+            let mut calls = lock_unpoisoned(&sched.calls);
             if let Some(e) = calls.get_mut(&cid_clone) {
                 match res {
                     Ok(v) => {
@@ -349,14 +350,14 @@ impl CallScheduler {
             Self::trim_owner_history_locked(&mut calls, &args.owner_code);
         });
 
-        if let Some(e) = self.calls.lock().unwrap().get_mut(&call_id) {
+        if let Some(e) = lock_unpoisoned(&self.calls).get_mut(&call_id) {
             e.task = Some(handle);
         }
         view
     }
 
     pub fn cancel_scheduled(&self, owner_code: &str, call_id: &str) -> Result<(bool, bool), String> {
-        let mut calls = self.calls.lock().unwrap();
+        let mut calls = lock_unpoisoned(&self.calls);
         let Some(entry) = calls.get_mut(call_id) else {
             return Ok((false, false));
         };
