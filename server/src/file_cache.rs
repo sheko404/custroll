@@ -8,11 +8,51 @@ use crate::auth::now_secs_f64;
 use crate::lock_unpoisoned;
 use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 pub const CACHE_TTL_SECONDS: f64 = 300.0;
+pub const MAX_FILE_SIZE_BYTES: usize = 50 * 1024 * 1024;
+
+/// Canonical maximum file size enforced uniformly across all file & audio
+/// upload/push/pull/call endpoints (REST + MCP). Defaults to 50 MB and can
+/// be overridden with `CUSTROLL_MAX_FILE_BYTES` (minimum 1024 bytes).
+pub fn max_file_size_bytes() -> usize {
+    std::env::var("CUSTROLL_MAX_FILE_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 1024)
+        .unwrap_or(MAX_FILE_SIZE_BYTES)
+}
+
+pub fn max_file_size_label(limit_bytes: usize) -> String {
+    if limit_bytes % (1024 * 1024) == 0 {
+        format!("{} MB", limit_bytes / (1024 * 1024))
+    } else if limit_bytes % 1024 == 0 {
+        format!("{} KB", limit_bytes / 1024)
+    } else {
+        format!("{limit_bytes} bytes")
+    }
+}
+
+pub fn remove_files_off_runtime(paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::task::spawn_blocking(move || {
+            for p in paths {
+                let _ = fs::remove_file(&p);
+            }
+        });
+    } else {
+        for p in paths {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CachedFile {
@@ -77,7 +117,7 @@ impl FileRelayCache {
         }
     }
 
-    fn cleanup_locked(inner: &mut FileCacheInner) {
+    fn cleanup_locked(inner: &mut FileCacheInner) -> Vec<PathBuf> {
         let now = now_secs_f64();
         let expired: Vec<String> = inner
             .files
@@ -85,14 +125,16 @@ impl FileRelayCache {
             .filter(|(_, item)| now - item.created_at > CACHE_TTL_SECONDS)
             .map(|(k, _)| k.clone())
             .collect();
+        let mut to_remove = Vec::with_capacity(expired.len());
         for fid in expired {
             if let Some(item) = inner.files.remove(&fid) {
-                let _ = fs::remove_file(&item.path);
+                to_remove.push(item.path);
             }
         }
         inner
             .pull_reservations
             .retain(|_, r| now - r.created_at <= CACHE_TTL_SECONDS);
+        to_remove
     }
 
     pub fn put(
@@ -101,13 +143,19 @@ impl FileRelayCache {
         filename: &str,
         content: &[u8],
         mime_type: &str,
-    ) -> std::io::Result<CachedFile> {
+    ) -> io::Result<CachedFile> {
+        let limit = max_file_size_bytes();
+        if content.len() > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("File too large (max {})", max_file_size_label(limit)),
+            ));
+        }
         let _ = fs::create_dir_all(&self.cache_dir);
-        let mut inner = lock_unpoisoned(&self.inner);
-        Self::cleanup_locked(&mut inner);
         let file_id = Uuid::new_v4().simple().to_string();
         let safe_name = Self::safe_filename(filename);
         let path = self.cache_dir.join(format!("{file_id}_{safe_name}"));
+        // Perform disk write BEFORE acquiring the mutex so lock holders never block on I/O.
         fs::write(&path, content)?;
         let item = CachedFile {
             file_id: file_id.clone(),
@@ -122,39 +170,84 @@ impl FileRelayCache {
             size_bytes: content.len(),
             created_at: now_secs_f64(),
         };
-        inner.files.insert(file_id, item.clone());
+        let expired = {
+            let mut inner = lock_unpoisoned(&self.inner);
+            let exp = Self::cleanup_locked(&mut inner);
+            inner.files.insert(file_id, item.clone());
+            exp
+        };
+        for p in expired {
+            let _ = fs::remove_file(&p);
+        }
         Ok(item)
     }
 
+    pub async fn put_async(
+        self: &Arc<Self>,
+        owner_code: String,
+        filename: String,
+        content: Vec<u8>,
+        mime_type: String,
+    ) -> io::Result<CachedFile> {
+        let cache = Arc::clone(self);
+        tokio::task::spawn_blocking(move || cache.put(&owner_code, &filename, &content, &mime_type))
+            .await
+            .map_err(|e| io::Error::other(format!("file cache task failed: {e}")))?
+    }
+
     pub fn pop_for_owner(&self, file_id: &str, owner_code: &str) -> Option<(CachedFile, Vec<u8>)> {
-        let mut inner = lock_unpoisoned(&self.inner);
-        Self::cleanup_locked(&mut inner);
-        let matches = inner
-            .files
-            .get(file_id)
-            .map(|i| i.owner_code == owner_code)
-            .unwrap_or(false);
-        if !matches {
-            return None;
+        let (item_opt, expired) = {
+            let mut inner = lock_unpoisoned(&self.inner);
+            let exp = Self::cleanup_locked(&mut inner);
+            let matches = inner
+                .files
+                .get(file_id)
+                .map(|i| i.owner_code == owner_code)
+                .unwrap_or(false);
+            if !matches {
+                (None, exp)
+            } else {
+                let item = inner.files.remove(file_id);
+                inner.pull_reservations.remove(file_id);
+                (item, exp)
+            }
+        };
+        for p in expired {
+            let _ = fs::remove_file(&p);
         }
-        let item = inner.files.remove(file_id)?;
-        inner.pull_reservations.remove(file_id);
+        let item = item_opt?;
         let data = fs::read(&item.path).unwrap_or_default();
         let _ = fs::remove_file(&item.path);
         Some((item, data))
     }
 
+    pub async fn pop_for_owner_async(
+        self: &Arc<Self>,
+        file_id: String,
+        owner_code: String,
+    ) -> Option<(CachedFile, Vec<u8>)> {
+        let cache = Arc::clone(self);
+        tokio::task::spawn_blocking(move || cache.pop_for_owner(&file_id, &owner_code))
+            .await
+            .ok()
+            .flatten()
+    }
+
     pub fn reserve_pull(&self, owner_code: &str) -> String {
-        let mut inner = lock_unpoisoned(&self.inner);
-        Self::cleanup_locked(&mut inner);
-        let transfer_id = Uuid::new_v4().simple().to_string();
-        inner.pull_reservations.insert(
-            transfer_id.clone(),
-            PullReservation {
-                owner_code: owner_code.to_string(),
-                created_at: now_secs_f64(),
-            },
-        );
+        let (transfer_id, expired) = {
+            let mut inner = lock_unpoisoned(&self.inner);
+            let exp = Self::cleanup_locked(&mut inner);
+            let transfer_id = Uuid::new_v4().simple().to_string();
+            inner.pull_reservations.insert(
+                transfer_id.clone(),
+                PullReservation {
+                    owner_code: owner_code.to_string(),
+                    created_at: now_secs_f64(),
+                },
+            );
+            (transfer_id, exp)
+        };
+        remove_files_off_runtime(expired);
         transfer_id
     }
 
@@ -166,18 +259,29 @@ impl FileRelayCache {
         content: &[u8],
         mime_type: &str,
     ) -> Option<CachedFile> {
-        let _ = fs::create_dir_all(&self.cache_dir);
-        let mut inner = lock_unpoisoned(&self.inner);
-        Self::cleanup_locked(&mut inner);
-        let valid = inner
-            .pull_reservations
-            .get(transfer_id)
-            .map(|r| r.owner_code == owner_code)
-            .unwrap_or(false);
+        if content.len() > max_file_size_bytes() {
+            return None;
+        }
+        let (valid, expired) = {
+            let mut inner = lock_unpoisoned(&self.inner);
+            let exp = Self::cleanup_locked(&mut inner);
+            let ok = inner
+                .pull_reservations
+                .get(transfer_id)
+                .map(|r| r.owner_code == owner_code)
+                .unwrap_or(false);
+            if ok {
+                inner.pull_reservations.remove(transfer_id);
+            }
+            (ok, exp)
+        };
+        for p in expired {
+            let _ = fs::remove_file(&p);
+        }
         if !valid {
             return None;
         }
-        inner.pull_reservations.remove(transfer_id);
+        let _ = fs::create_dir_all(&self.cache_dir);
         let safe_name = Self::safe_filename(filename);
         let path = self.cache_dir.join(format!("pull_{transfer_id}_{safe_name}"));
         fs::write(&path, content).ok()?;
@@ -194,16 +298,42 @@ impl FileRelayCache {
             size_bytes: content.len(),
             created_at: now_secs_f64(),
         };
+        let mut inner = lock_unpoisoned(&self.inner);
         inner.files.insert(transfer_id.to_string(), item.clone());
         Some(item)
     }
 
+    pub async fn complete_pull_async(
+        self: &Arc<Self>,
+        transfer_id: String,
+        owner_code: String,
+        filename: String,
+        content: Vec<u8>,
+        mime_type: String,
+    ) -> Option<CachedFile> {
+        let cache = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            cache.complete_pull(&transfer_id, &owner_code, &filename, &content, &mime_type)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     pub fn delete(&self, file_id: &str) {
-        let mut inner = lock_unpoisoned(&self.inner);
-        inner.pull_reservations.remove(file_id);
-        if let Some(item) = inner.files.remove(file_id) {
-            let _ = fs::remove_file(&item.path);
+        let path_opt = {
+            let mut inner = lock_unpoisoned(&self.inner);
+            inner.pull_reservations.remove(file_id);
+            inner.files.remove(file_id).map(|item| item.path)
+        };
+        if let Some(p) = path_opt {
+            let _ = fs::remove_file(&p);
         }
+    }
+
+    pub async fn delete_async(self: &Arc<Self>, file_id: String) {
+        let cache = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || cache.delete(&file_id)).await;
     }
 }
 

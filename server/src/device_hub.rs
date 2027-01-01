@@ -12,9 +12,21 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
+
+/// Maximum queued outbound WebSocket frames per connected device before treating
+/// the peer as a stalled/slow consumer and disconnecting it to bound server memory.
+pub const DEFAULT_WS_OUTBOUND_QUEUE_CAP: usize = 128;
+
+pub fn ws_outbound_queue_cap() -> usize {
+    std::env::var("CUSTROLL_WS_QUEUE_CAP")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_WS_OUTBOUND_QUEUE_CAP)
+        .clamp(8, 4096)
+}
 
 #[derive(Debug, Clone)]
 pub enum HubError {
@@ -68,22 +80,31 @@ pub struct SessionHandle {
     pub owner_code: String,
     pub device_id: String,
     pub platform: String,
-    pub tx: mpsc::UnboundedSender<Message>,
+    pub tx: mpsc::Sender<Message>,
+    pub disconnect_tx: watch::Sender<bool>,
 }
 
 impl SessionHandle {
     pub fn send_json(&self, val: &Value) -> Result<(), String> {
         let text = serde_json::to_string(val).map_err(|e| e.to_string())?;
-        self.tx
-            .send(Message::Text(text))
-            .map_err(|_| "WebSocket channel closed".to_string())
+        match self.tx.try_send(Message::Text(text)) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let _ = self.disconnect_tx.send(true);
+                Err("Device outbound queue full (slow or stalled reader)".to_string())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err("WebSocket channel closed".to_string())
+            }
+        }
     }
 
     pub fn send_close(&self, code: u16, reason: &str) {
-        let _ = self.tx.send(Message::Close(Some(CloseFrame {
+        let _ = self.tx.try_send(Message::Close(Some(CloseFrame {
             code,
             reason: std::borrow::Cow::Owned(reason.to_string()),
         })));
+        let _ = self.disconnect_tx.send(true);
     }
 }
 
@@ -99,7 +120,8 @@ pub struct DeviceSession {
     pub screen_height: StdMutex<i64>,
     pub connected_at: f64,
     pub last_seen: StdMutex<f64>,
-    pub tx: mpsc::UnboundedSender<Message>,
+    pub tx: mpsc::Sender<Message>,
+    pub disconnect_tx: watch::Sender<bool>,
     pub pending: StdMutex<HashMap<String, oneshot::Sender<Result<Value, HubError>>>>,
     pub active_commands: AtomicUsize,
     pub idle_notify_task: StdMutex<Option<JoinHandle<()>>>,
@@ -123,16 +145,22 @@ impl DeviceSession {
 
     pub fn send_json(&self, val: &Value) -> Result<(), String> {
         let text = serde_json::to_string(val).map_err(|e| e.to_string())?;
-        self.tx
-            .send(Message::Text(text))
-            .map_err(|_| "WebSocket closed".to_string())
+        match self.tx.try_send(Message::Text(text)) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let _ = self.disconnect_tx.send(true);
+                Err("Device outbound queue full (slow or stalled reader)".to_string())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err("WebSocket closed".to_string()),
+        }
     }
 
     pub fn close_with(&self, code: u16, reason: &str) {
-        let _ = self.tx.send(Message::Close(Some(CloseFrame {
+        let _ = self.tx.try_send(Message::Close(Some(CloseFrame {
             code,
             reason: std::borrow::Cow::Owned(reason.to_string()),
         })));
+        let _ = self.disconnect_tx.send(true);
     }
 
     fn fail_all_pending(&self, msg: &str) {
@@ -162,7 +190,8 @@ impl DeviceHub {
         owner_code: &str,
         device_id: &str,
         device_name: &str,
-        tx: mpsc::UnboundedSender<Message>,
+        tx: mpsc::Sender<Message>,
+        disconnect_tx: watch::Sender<bool>,
         two_factor_enabled: bool,
         android_version: &str,
         screen_width: i64,
@@ -192,6 +221,7 @@ impl DeviceHub {
             connected_at: now,
             last_seen: StdMutex::new(now),
             tx,
+            disconnect_tx,
             pending: StdMutex::new(HashMap::new()),
             active_commands: AtomicUsize::new(0),
             idle_notify_task: StdMutex::new(None),
@@ -410,6 +440,7 @@ impl DeviceHub {
             device_id: sess.device_id.clone(),
             platform,
             tx: sess.tx.clone(),
+            disconnect_tx: sess.disconnect_tx.clone(),
         })
     }
 
@@ -509,13 +540,15 @@ impl DeviceHub {
         if let Some(prev) = guard.take() {
             prev.abort();
         }
-        let s = Arc::clone(session);
-        *guard = Some(tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(4)).await;
-            if s.active_commands.load(Ordering::SeqCst) == 0 {
-                Self::send_control_state(&s, false, "", "");
-            }
-        }));
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let s = Arc::clone(session);
+            *guard = Some(handle.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                if s.active_commands.load(Ordering::SeqCst) == 0 {
+                    Self::send_control_state(&s, false, "", "");
+                }
+            }));
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -529,6 +562,23 @@ impl DeviceHub {
         agent_name: &str,
         timed_grant: Option<&TimedGrant>,
     ) -> Result<Value, HubError> {
+        /// RAII guard that guarantees `active_commands` is decremented and `pending` is cleaned
+        /// up even if the calling task/future is aborted or cancelled mid-await (e.g. a cancelled
+        /// scheduled call or disconnected HTTP client), so auto-update drain can never hang.
+        struct InFlightGuard {
+            session: Arc<DeviceSession>,
+            req_id: String,
+        }
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                lock_unpoisoned(&self.session.pending).remove(&self.req_id);
+                let prev = self.session.active_commands.fetch_sub(1, Ordering::SeqCst);
+                if prev <= 1 {
+                    DeviceHub::schedule_idle_control_clear(&self.session);
+                }
+            }
+        }
+
         let session = self.resolve_session(owner_code, device_id).await?;
         let req_id = Uuid::new_v4().simple().to_string();
         let (tx, rx) = oneshot::channel();
@@ -541,6 +591,10 @@ impl DeviceHub {
             }
         }
         session.active_commands.fetch_add(1, Ordering::SeqCst);
+        let _in_flight_guard = InFlightGuard {
+            session: Arc::clone(&session),
+            req_id: req_id.clone(),
+        };
         Self::send_control_state(&session, true, command, agent_name);
 
         let message = json!({
@@ -550,32 +604,21 @@ impl DeviceHub {
             "params": if params.is_null() { json!({}) } else { params },
         });
 
-        let send_res = session.send_json(&message);
-        let outcome = if let Err(e) = send_res {
-            lock_unpoisoned(&session.pending).remove(&req_id);
-            Err(HubError::Disconnected(e))
-        } else {
-            match tokio::time::timeout(Duration::from_secs_f64(timeout_secs.max(0.5)), rx).await {
-                Ok(Ok(Ok(mut val))) => {
-                    attach_grant_if_timed(&mut val, timed_grant);
-                    Ok(val)
-                }
-                Ok(Ok(Err(e))) => Err(e),
-                Ok(Err(_)) => Err(HubError::Disconnected("Device disconnected".to_string())),
-                Err(_) => {
-                    lock_unpoisoned(&session.pending).remove(&req_id);
-                    Err(HubError::Timeout(format!(
-                        "Command '{command}' timed out after {timeout_secs}s"
-                    )))
-                }
-            }
-        };
-
-        let prev = session.active_commands.fetch_sub(1, Ordering::SeqCst);
-        if prev <= 1 {
-            Self::schedule_idle_control_clear(&session);
+        if let Err(e) = session.send_json(&message) {
+            return Err(HubError::Disconnected(e));
         }
-        outcome
+
+        match tokio::time::timeout(Duration::from_secs_f64(timeout_secs.max(0.5)), rx).await {
+            Ok(Ok(Ok(mut val))) => {
+                attach_grant_if_timed(&mut val, timed_grant);
+                Ok(val)
+            }
+            Ok(Ok(Err(e))) => Err(e),
+            Ok(Err(_)) => Err(HubError::Disconnected("Device disconnected".to_string())),
+            Err(_) => Err(HubError::Timeout(format!(
+                "Command '{command}' timed out after {timeout_secs}s"
+            ))),
+        }
     }
 }
 

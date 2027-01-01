@@ -3,6 +3,7 @@
 //! strictly isolated per authenticated 8-character owner_code.
 
 use crate::call_scheduler::{parse_schedule_delay, ScheduleCallArgs};
+use crate::file_cache::{max_file_size_bytes, max_file_size_label};
 use crate::two_factor::{attach_grant_if_timed, TimedGrant};
 use crate::{AppState, APP_VERSION};
 use base64::engine::general_purpose::STANDARD as B64;
@@ -755,10 +756,19 @@ async fn call_tool(
             let filename = s_def(args, "filename", "file.bin");
             let b64 = s_def(args, "content_base64", "");
             let mime = s_def(args, "mime_type", "application/octet-stream");
+            let limit = max_file_size_bytes();
+            let max_b64_len = (limit / 3 + 2).saturating_mul(4).saturating_add(16);
+            if b64.len() > max_b64_len {
+                return Err(format!("File too large (max {})", max_file_size_label(limit)));
+            }
             let content = B64.decode(b64.as_bytes()).map_err(|e| format!("Invalid base64: {e}"))?;
+            if content.len() > limit {
+                return Err(format!("File too large (max {})", max_file_size_label(limit)));
+            }
             let cached = state
                 .file_cache
-                .put(owner_code, &filename, &content, &mime)
+                .put_async(owner_code.to_string(), filename, content, mime)
+                .await
                 .map_err(|e| e.to_string())?;
             let fetch_url = format!("{base_url}/api/files/fetch/{}", cached.file_id);
             let res = send(
@@ -773,7 +783,7 @@ async fn call_tool(
                 60.0,
             )
             .await;
-            state.file_cache.delete(&cached.file_id);
+            state.file_cache.delete_async(cached.file_id).await;
             Ok(text_content(serde_json::to_string(&res?).unwrap()))
         }
         "hold_and_drag" => {
@@ -857,7 +867,9 @@ async fn call_tool(
         }
         "pull_file_from_phone" => {
             let path = s_def(args, "path", "");
-            let max_bytes = i_def(args, "max_bytes", 26_214_400);
+            let limit_i64 = max_file_size_bytes() as i64;
+            let default_pull = 26_214_400_i64.min(limit_i64);
+            let max_bytes = i_def(args, "max_bytes", default_pull).clamp(1024, limit_i64);
             let transfer_id = state.file_cache.reserve_pull(owner_code);
             let push_url = format!("{base_url}/api/files/push/{transfer_id}");
             let res = send(
@@ -868,12 +880,15 @@ async fn call_tool(
             .await;
             let out = match res {
                 Ok(v) if !v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) => {
-                    state.file_cache.delete(&transfer_id);
+                    state.file_cache.delete_async(transfer_id).await;
                     v
                 }
                 Ok(v) => {
-                    let popped = state.file_cache.pop_for_owner(&transfer_id, owner_code);
-                    state.file_cache.delete(&transfer_id);
+                    let popped = state
+                        .file_cache
+                        .pop_for_owner_async(transfer_id.clone(), owner_code.to_string())
+                        .await;
+                    state.file_cache.delete_async(transfer_id).await;
                     match popped {
                         Some((item, data)) => json!({
                             "ok": true,
@@ -890,7 +905,7 @@ async fn call_tool(
                     }
                 }
                 Err(e) => {
-                    state.file_cache.delete(&transfer_id);
+                    state.file_cache.delete_async(transfer_id).await;
                     return Err(e);
                 }
             };
@@ -909,8 +924,19 @@ async fn call_tool(
             let auto_hang_up = b_def(args, "auto_hang_up", true);
             let delay_seconds = f_def(args, "delay_seconds", 0.0);
             let at = s_def(args, "at", "");
+            let limit = max_file_size_bytes();
             let audio_bytes = if !audio_b64.is_empty() {
-                Some(B64.decode(audio_b64.as_bytes()).map_err(|e| format!("Invalid audio_base64: {e}"))?)
+                let max_b64_len = (limit / 3 + 2).saturating_mul(4).saturating_add(16);
+                if audio_b64.len() > max_b64_len {
+                    return Err(format!("File too large (max {})", max_file_size_label(limit)));
+                }
+                let decoded = B64
+                    .decode(audio_b64.as_bytes())
+                    .map_err(|e| format!("Invalid audio_base64: {e}"))?;
+                if decoded.len() > limit {
+                    return Err(format!("File too large (max {})", max_file_size_label(limit)));
+                }
+                Some(decoded)
             } else {
                 None
             };
@@ -928,27 +954,38 @@ async fn call_tool(
                 }
             };
             if delay_s > 0.0 {
-                let view = state.call_scheduler.schedule_call(
-                    Arc::clone(&state.hub),
-                    Arc::clone(&state.file_cache),
-                    ScheduleCallArgs {
-                        owner_code: owner_code.to_string(),
-                        device_id: dev_id.map(|s| s.to_string()),
-                        public_base_url: base_url.to_string(),
-                        caller_name,
-                        message,
-                        audio_bytes,
-                        audio_filename: "agent_voice.mp3".to_string(),
-                        audio_mime_type: audio_mime,
-                        audio_url,
-                        language,
-                        speech_rate,
-                        ring_timeout_s,
-                        auto_hang_up,
-                        delay_seconds: delay_s,
-                        fire_at,
-                    },
-                );
+                let view = match state
+                    .call_scheduler
+                    .schedule_call(
+                        Arc::clone(&state.hub),
+                        Arc::clone(&state.file_cache),
+                        ScheduleCallArgs {
+                            owner_code: owner_code.to_string(),
+                            device_id: dev_id.map(|s| s.to_string()),
+                            public_base_url: base_url.to_string(),
+                            caller_name,
+                            message,
+                            audio_bytes,
+                            audio_filename: "agent_voice.mp3".to_string(),
+                            audio_mime_type: audio_mime,
+                            audio_url,
+                            language,
+                            speech_rate,
+                            ring_timeout_s,
+                            auto_hang_up,
+                            delay_seconds: delay_s,
+                            fire_at,
+                        },
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Ok(text_content(
+                            json!({"ok": false, "error": {"code": "too_many_scheduled_calls", "message": e}}).to_string(),
+                        ));
+                    }
+                };
                 let mut data = serde_json::to_value(view).unwrap();
                 data["delay_seconds"] = json!((delay_s * 1000.0).round() / 1000.0);
                 return Ok(text_content(json!({"ok": true, "data": data}).to_string()));
@@ -970,10 +1007,16 @@ async fn call_tool(
                 "wait_for_answer": wait_for_answer,
                 "auto_hang_up": auto_hang_up,
             });
-            if let Some(ab) = &audio_bytes {
+            if let Some(ab) = audio_bytes {
                 let cached = state
                     .file_cache
-                    .put(owner_code, &format!("call_{call_id}.mp3"), ab, &audio_mime)
+                    .put_async(
+                        owner_code.to_string(),
+                        format!("call_{call_id}.mp3"),
+                        ab,
+                        audio_mime,
+                    )
+                    .await
                     .map_err(|e| e.to_string())?;
                 cmd_params["audio_fetch_url"] = json!(format!("{base_url}/api/files/fetch/{}", cached.file_id));
                 cached_id = Some(cached.file_id);
@@ -987,7 +1030,7 @@ async fn call_tool(
             };
             let res = send("incoming_call", cmd_params, timeout).await;
             if let Some(cid) = cached_id {
-                state.file_cache.delete(&cid);
+                state.file_cache.delete_async(cid).await;
             }
             let val = res?;
             if val.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {

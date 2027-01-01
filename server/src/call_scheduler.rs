@@ -3,13 +3,12 @@
 
 use crate::auth::now_secs_f64;
 use crate::device_hub::DeviceHub;
-use crate::file_cache::FileRelayCache;
+use crate::file_cache::{max_file_size_bytes, max_file_size_label, remove_files_off_runtime, FileRelayCache};
 use crate::lock_unpoisoned;
 use chrono::{DateTime, NaiveDateTime};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,6 +17,8 @@ use uuid::Uuid;
 
 pub const MAX_SCHEDULE_DELAY_S: f64 = 7.0 * 24.0 * 3600.0;
 pub const MAX_HISTORY_PER_OWNER: usize = 50;
+pub const MAX_SCHEDULED_PER_OWNER: usize = 50;
+pub const MAX_TOTAL_CALLS: usize = 2000;
 
 pub fn parse_schedule_delay(delay_seconds: f64, at: &str) -> Result<(f64, f64), String> {
     let now = now_secs_f64();
@@ -90,10 +91,8 @@ struct CallEntry {
 }
 
 impl CallEntry {
-    fn cleanup_audio(&mut self) {
-        if let Some(p) = self.staged_audio_path.take() {
-            let _ = fs::remove_file(&p);
-        }
+    fn take_audio_path(&mut self) -> Option<PathBuf> {
+        self.staged_audio_path.take()
     }
 
     fn to_view(&self) -> CallEntryView {
@@ -130,16 +129,42 @@ pub struct ScheduleCallArgs {
 
 pub struct CallScheduler {
     calls: Mutex<HashMap<String, CallEntry>>,
+    pub max_scheduled_per_owner: usize,
+    pub max_total_calls: usize,
 }
 
 impl CallScheduler {
     pub fn new() -> Self {
+        let max_per_owner = std::env::var("CUSTROLL_MAX_SCHEDULED_PER_OWNER")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(MAX_SCHEDULED_PER_OWNER);
+        let max_total = std::env::var("CUSTROLL_MAX_TOTAL_CALLS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(MAX_TOTAL_CALLS);
+        Self::with_limits(max_per_owner, max_total)
+    }
+
+    pub fn with_limits(max_scheduled_per_owner: usize, max_total_calls: usize) -> Self {
         Self {
             calls: Mutex::new(HashMap::new()),
+            max_scheduled_per_owner: max_scheduled_per_owner.max(1),
+            max_total_calls: max_total_calls.max(1),
         }
     }
 
-    fn trim_owner_history_locked(calls: &mut HashMap<String, CallEntry>, owner_code: &str) {
+    pub fn total_calls_len(&self) -> usize {
+        lock_unpoisoned(&self.calls).len()
+    }
+
+    fn trim_owner_history_locked(
+        calls: &mut HashMap<String, CallEntry>,
+        owner_code: &str,
+    ) -> Vec<PathBuf> {
+        let mut to_remove = Vec::new();
         let mut done: Vec<(String, f64)> = calls
             .values()
             .filter(|e| e.owner_code == owner_code && e.status != "scheduled" && e.status != "ringing")
@@ -150,10 +175,72 @@ impl CallScheduler {
             let excess = done.len() - MAX_HISTORY_PER_OWNER;
             for (cid, _) in done.into_iter().take(excess) {
                 if let Some(mut old) = calls.remove(&cid) {
-                    old.cleanup_audio();
+                    if let Some(p) = old.take_audio_path() {
+                        to_remove.push(p);
+                    }
                 }
             }
         }
+        to_remove
+    }
+
+    fn trim_global_history_locked(
+        calls: &mut HashMap<String, CallEntry>,
+        target_max: usize,
+    ) -> Vec<PathBuf> {
+        let mut to_remove = Vec::new();
+        if calls.len() <= target_max {
+            return to_remove;
+        }
+        let mut done: Vec<(String, f64)> = calls
+            .values()
+            .filter(|e| e.status != "scheduled" && e.status != "ringing")
+            .map(|e| (e.call_id.clone(), e.created_at))
+            .collect();
+        if done.is_empty() {
+            return to_remove;
+        }
+        done.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        let excess = calls.len().saturating_sub(target_max);
+        for (cid, _) in done.into_iter().take(excess) {
+            if let Some(mut old) = calls.remove(&cid) {
+                if let Some(p) = old.take_audio_path() {
+                    to_remove.push(p);
+                }
+            }
+        }
+        to_remove
+    }
+
+    fn check_schedule_capacity_locked(
+        &self,
+        calls: &mut HashMap<String, CallEntry>,
+        owner_code: &str,
+    ) -> Result<Vec<PathBuf>, String> {
+        let mut to_remove = Self::trim_owner_history_locked(calls, owner_code);
+        let active_for_owner = calls
+            .values()
+            .filter(|e| {
+                e.owner_code == owner_code && (e.status == "scheduled" || e.status == "ringing")
+            })
+            .count();
+        if active_for_owner >= self.max_scheduled_per_owner {
+            return Err(format!(
+                "Too many scheduled calls for this pairing code (max {}). Cancel an existing call first.",
+                self.max_scheduled_per_owner
+            ));
+        }
+        if calls.len() >= self.max_total_calls {
+            let target = self.max_total_calls.saturating_sub(1);
+            to_remove.extend(Self::trim_global_history_locked(calls, target));
+        }
+        if calls.len() >= self.max_total_calls {
+            return Err(format!(
+                "Server scheduled-call capacity reached (max {}). Try again later.",
+                self.max_total_calls
+            ));
+        }
+        Ok(to_remove)
     }
 
     pub fn list_for_owner(&self, owner_code: &str) -> Vec<CallEntryView> {
@@ -197,27 +284,48 @@ impl CallScheduler {
             task: None,
         };
         let view = entry.to_view();
-        let mut calls = lock_unpoisoned(&self.calls);
-        calls.insert(call_id.to_string(), entry);
-        Self::trim_owner_history_locked(&mut calls, owner_code);
+        let stale_audio = {
+            let mut calls = lock_unpoisoned(&self.calls);
+            calls.insert(call_id.to_string(), entry);
+            let mut rm = Self::trim_owner_history_locked(&mut calls, owner_code);
+            rm.extend(Self::trim_global_history_locked(&mut calls, self.max_total_calls));
+            rm
+        };
+        remove_files_off_runtime(stale_audio);
         view
     }
 
-    pub fn schedule_call(
+    pub async fn schedule_call(
         self: &Arc<Self>,
         hub: Arc<DeviceHub>,
         file_cache: Arc<FileRelayCache>,
         args: ScheduleCallArgs,
-    ) -> CallEntryView {
+    ) -> Result<CallEntryView, String> {
+        let limit = max_file_size_bytes();
+        if let Some(bytes) = &args.audio_bytes {
+            if bytes.len() > limit {
+                return Err(format!(
+                    "Call audio too large (max {})",
+                    max_file_size_label(limit)
+                ));
+            }
+        }
+        // Fail fast before staging any audio to disk if capacity is already full.
+        let pre_trim = {
+            let mut calls = lock_unpoisoned(&self.calls);
+            self.check_schedule_capacity_locked(&mut calls, &args.owner_code)?
+        };
+        remove_files_off_runtime(pre_trim);
+
         let call_id = Uuid::new_v4().simple().to_string()[..12].to_string();
         let mut staged_path: Option<PathBuf> = None;
         if let Some(bytes) = &args.audio_bytes {
             if !bytes.is_empty() {
-                let _ = fs::create_dir_all(&file_cache.cache_dir);
+                let _ = tokio::fs::create_dir_all(&file_cache.cache_dir).await;
                 let p = file_cache
                     .cache_dir
                     .join(format!("sched_call_{call_id}.audio"));
-                if fs::write(&p, bytes).is_ok() {
+                if tokio::fs::write(&p, bytes).await.is_ok() {
                     staged_path = Some(p);
                 }
             }
@@ -246,10 +354,23 @@ impl CallScheduler {
             task: None,
         };
         let view = entry.to_view();
-        {
+        let post_trim = {
             let mut calls = lock_unpoisoned(&self.calls);
-            calls.insert(call_id.clone(), entry);
-        }
+            match self.check_schedule_capacity_locked(&mut calls, &args.owner_code) {
+                Ok(rm) => {
+                    calls.insert(call_id.clone(), entry);
+                    rm
+                }
+                Err(err) => {
+                    drop(calls);
+                    if let Some(p) = staged_path {
+                        remove_files_off_runtime(vec![p]);
+                    }
+                    return Err(err);
+                }
+            }
+        };
+        remove_files_off_runtime(post_trim);
 
         let sched = Arc::clone(self);
         let cid_clone = call_id.clone();
@@ -282,18 +403,21 @@ impl CallScheduler {
             });
 
             if let Some(sp) = &staged_path {
-                if let Ok(raw) = fs::read(sp) {
+                if let Ok(raw) = tokio::fs::read(sp).await {
                     let fname = if args.audio_filename.is_empty() {
                         format!("call_{cid_clone}.mp3")
                     } else {
                         args.audio_filename.clone()
                     };
                     let mime = if args.audio_mime_type.is_empty() {
-                        "audio/mpeg"
+                        "audio/mpeg".to_string()
                     } else {
-                        &args.audio_mime_type
+                        args.audio_mime_type.clone()
                     };
-                    if let Ok(cached) = file_cache.put(&args.owner_code, &fname, &raw, mime) {
+                    if let Ok(cached) = file_cache
+                        .put_async(args.owner_code.clone(), fname, raw, mime)
+                        .await
+                    {
                         let fetch_url =
                             format!("{}/api/files/fetch/{}", args.public_base_url, cached.file_id);
                         cached_id = Some(cached.file_id);
@@ -317,60 +441,72 @@ impl CallScheduler {
                 .await;
 
             if let Some(cid) = cached_id {
-                file_cache.delete(&cid);
+                file_cache.delete_async(cid).await;
             }
 
-            let mut calls = lock_unpoisoned(&sched.calls);
-            if let Some(e) = calls.get_mut(&cid_clone) {
-                match res {
-                    Ok(v) => {
-                        let ok = v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
-                        if ok {
-                            e.status = v
-                                .get("data")
-                                .and_then(|d| d.get("status"))
-                                .and_then(|s| s.as_str())
-                                .unwrap_or("completed")
-                                .to_string();
-                        } else {
-                            e.status = "error".to_string();
+            let mut to_remove = Vec::new();
+            {
+                let mut calls = lock_unpoisoned(&sched.calls);
+                if let Some(e) = calls.get_mut(&cid_clone) {
+                    match res {
+                        Ok(v) => {
+                            let ok = v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
+                            if ok {
+                                e.status = v
+                                    .get("data")
+                                    .and_then(|d| d.get("status"))
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("completed")
+                                    .to_string();
+                            } else {
+                                e.status = "error".to_string();
+                            }
+                            e.result = Some(v);
                         }
-                        e.result = Some(v);
+                        Err(err) => {
+                            e.status = "error".to_string();
+                            e.result = Some(json!({
+                                "ok": false,
+                                "error": { "code": "device_error", "message": err.to_string() }
+                            }));
+                        }
                     }
-                    Err(err) => {
-                        e.status = "error".to_string();
-                        e.result = Some(json!({
-                            "ok": false,
-                            "error": { "code": "device_error", "message": err.to_string() }
-                        }));
+                    if let Some(p) = e.take_audio_path() {
+                        to_remove.push(p);
                     }
                 }
-                e.cleanup_audio();
+                to_remove.extend(Self::trim_owner_history_locked(&mut calls, &args.owner_code));
             }
-            Self::trim_owner_history_locked(&mut calls, &args.owner_code);
+            remove_files_off_runtime(to_remove);
         });
 
         if let Some(e) = lock_unpoisoned(&self.calls).get_mut(&call_id) {
             e.task = Some(handle);
         }
-        view
+        Ok(view)
     }
 
     pub fn cancel_scheduled(&self, owner_code: &str, call_id: &str) -> Result<(bool, bool), String> {
-        let mut calls = lock_unpoisoned(&self.calls);
-        let Some(entry) = calls.get_mut(call_id) else {
-            return Ok((false, false));
+        let (res, audio_path) = {
+            let mut calls = lock_unpoisoned(&self.calls);
+            let Some(entry) = calls.get_mut(call_id) else {
+                return Ok((false, false));
+            };
+            if entry.owner_code != owner_code {
+                return Err(format!("Access denied to call '{call_id}'."));
+            }
+            let was_scheduled = entry.status == "scheduled";
+            if let Some(task) = entry.task.take() {
+                task.abort();
+            }
+            entry.status = "cancelled".to_string();
+            let p = entry.take_audio_path();
+            ((true, was_scheduled), p)
         };
-        if entry.owner_code != owner_code {
-            return Err(format!("Access denied to call '{call_id}'."));
+        if let Some(p) = audio_path {
+            remove_files_off_runtime(vec![p]);
         }
-        let was_scheduled = entry.status == "scheduled";
-        if let Some(task) = entry.task.take() {
-            task.abort();
-        }
-        entry.status = "cancelled".to_string();
-        entry.cleanup_audio();
-        Ok((true, was_scheduled))
+        Ok(res)
     }
 }
 

@@ -153,6 +153,16 @@ bash setup.sh
 9. **Update Server from GitHub & Restart** — Pulls latest commits, rebuilds `cargo build --release`, and restarts `custroll.service`.
 0. **Exit**
 
+### Stopping the Server (`systemd`)
+
+When Custroll is running as a `systemd` service (`custroll.service`), always stop it with `systemctl`, **not** `kill`:
+
+```bash
+sudo systemctl stop custroll
+```
+
+`custroll.service` is configured with `Restart=always`, so sending `kill` / `SIGTERM` directly to the `custroll-server` process will cause `systemd` to immediately restart it on any exit. Use `sudo systemctl stop custroll` to stop it cleanly (and `sudo systemctl disable custroll` if you also do not want it to start on reboot).
+
 ---
 
 ## Connect Your Devices

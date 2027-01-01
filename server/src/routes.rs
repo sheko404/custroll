@@ -4,7 +4,8 @@
 use crate::auth::{VerifiedDevice, WS_TICKET_TTL_SECONDS};
 use crate::boot_sentinel;
 use crate::call_scheduler::{parse_schedule_delay, ScheduleCallArgs};
-use crate::device_hub::HubError;
+use crate::device_hub::{ws_outbound_queue_cap, HubError};
+use crate::file_cache::{max_file_size_bytes, max_file_size_label};
 use crate::mcp;
 use crate::two_factor::{attach_grant_if_timed, TimedGrant};
 use crate::{AppState, APP_VERSION};
@@ -21,7 +22,6 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::fs;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -620,6 +620,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // HTML UI, Guide, Downloads & Version
         .route("/", get(landing_page))
         .route("/control", get(control_ui))
+        .route("/control.js", get(control_js))
         .route("/agent-guide", get(agent_guide))
         .route("/api/version", get(api_version))
         .route("/download/apk", get(download_apk))
@@ -685,7 +686,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .merge(local_admin_router)
         .merge(public_api_router)
-        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(72 * 1024 * 1024))
         .layer(panic_layer)
 }
 
@@ -804,13 +805,25 @@ async fn handle_ws_connection(
     device_name: String,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    let (tx, mut rx) = mpsc::channel::<Message>(ws_outbound_queue_cap());
+    let (disconnect_tx, mut disconnect_rx) = tokio::sync::watch::channel(false);
+    let writer_disconnect = disconnect_tx.clone();
 
     let writer_task = tokio::spawn(async move {
+        let write_timeout = std::time::Duration::from_secs(15);
         while let Some(msg) = rx.recv().await {
             let is_close = matches!(msg, Message::Close(_));
-            if ws_tx.send(msg).await.is_err() || is_close {
-                break;
+            match tokio::time::timeout(write_timeout, ws_tx.send(msg)).await {
+                Ok(Ok(())) => {
+                    if is_close {
+                        break;
+                    }
+                }
+                Ok(Err(_)) | Err(_) => {
+                    // Socket failed or stalled peer stopped reading -> tear down connection
+                    let _ = writer_disconnect.send(true);
+                    break;
+                }
             }
         }
     });
@@ -825,6 +838,7 @@ async fn handle_ws_connection(
             &dev.device_id,
             &device_name,
             tx.clone(),
+            disconnect_tx,
             tf_enabled,
             "unknown",
             0,
@@ -841,24 +855,38 @@ async fn handle_ws_connection(
         }
     }
 
-    while let Some(Ok(msg)) = ws_rx.next().await {
-        match msg {
-            Message::Text(txt) => {
-                if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-                    if val.is_object() {
-                        if val.get("type").and_then(|v| v.as_str()) == Some("ping") {
-                            let _ = session.send_json(&json!({"type": "pong"}));
-                        } else {
-                            state.hub.handle_incoming(&session, val, &state.two_factor);
-                        }
-                    }
+    loop {
+        if *disconnect_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            res = disconnect_rx.changed() => {
+                if res.is_err() || *disconnect_rx.borrow() {
+                    break;
                 }
             }
-            Message::Ping(p) => {
-                let _ = tx.send(Message::Pong(p));
+            next_msg = ws_rx.next() => {
+                match next_msg {
+                    Some(Ok(Message::Text(txt))) => {
+                        if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                            if val.is_object() {
+                                if val.get("type").and_then(|v| v.as_str()) == Some("ping") {
+                                    let _ = session.send_json(&json!({"type": "pong"}));
+                                } else {
+                                    state.hub.handle_incoming(&session, val, &state.two_factor);
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(p))) => {
+                        if tx.try_send(Message::Pong(p)).is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    _ => {}
+                }
             }
-            Message::Close(_) => break,
-            _ => {}
         }
     }
 
@@ -1307,8 +1335,16 @@ async fn api_get_audit_log(
 // ---------------------------------------------------------------------------
 
 pub async fn evaluate_health_checks(state: &Arc<AppState>) -> (bool, Value) {
-    let (codes_ok, codes_msg) = state.code_store.check_storage_health();
-    let audit_ok = state.audit_log.is_alive();
+    let code_store = Arc::clone(&state.code_store);
+    let audit_log = Arc::clone(&state.audit_log);
+    let (codes_ok, codes_msg, audit_ok) = tokio::task::spawn_blocking(move || {
+        let (c_ok, c_msg) = code_store.check_storage_health();
+        let a_ok = audit_log.is_alive();
+        (c_ok, c_msg, a_ok)
+    })
+    .await
+    .unwrap_or_else(|e| (false, format!("health probe task failed: {e}"), false));
+
     let (updater_ok, updater_msg) = state.updater.is_healthy();
     let hub_ok = state.hub.ping_health(1.0).await;
     let (mcp_ok, mcp_msg) = mcp::self_check(state).await;
@@ -1326,8 +1362,18 @@ pub async fn evaluate_health_checks(state: &Arc<AppState>) -> (bool, Value) {
 
 async fn api_health(State(state): State<Arc<AppState>>) -> Response {
     let (all_ok, checks) = evaluate_health_checks(&state).await;
+    let updater = Arc::clone(&state.updater);
+    let server_dir = state.server_dir.clone();
+    let auto_update_status = tokio::task::spawn_blocking(move || {
+        if all_ok {
+            boot_sentinel::clear_boot_sentinel(&server_dir);
+        }
+        updater.status()
+    })
+    .await
+    .unwrap_or_else(|_| json!({}));
+
     if all_ok {
-        boot_sentinel::clear_boot_sentinel(&state.server_dir);
         return Json(json!({
             "status": "ok",
             "version": APP_VERSION,
@@ -1339,7 +1385,7 @@ async fn api_health(State(state): State<Arc<AppState>>) -> Response {
             "web_ui": "/control",
             "landing_page": "/",
             "checks": checks,
-            "auto_update": state.updater.status(),
+            "auto_update": auto_update_status,
         }))
         .into_response();
     }
@@ -1359,7 +1405,7 @@ async fn api_health(State(state): State<Arc<AppState>>) -> Response {
             "version": APP_VERSION,
             "failed_checks": failed,
             "checks": checks,
-            "auto_update": state.updater.status(),
+            "auto_update": auto_update_status,
         }),
     )
 }
@@ -1372,7 +1418,10 @@ async fn api_server_update_status(
     if let Err(r) = require_local_admin_request(&state, peer, &headers, false) {
         return r;
     }
-    let mut st = state.updater.status();
+    let updater = Arc::clone(&state.updater);
+    let mut st = tokio::task::spawn_blocking(move || updater.status())
+        .await
+        .unwrap_or_else(|_| json!({}));
     if let Some(obj) = st.as_object_mut() {
         obj.insert("ok".to_string(), json!(true));
     }
@@ -1405,8 +1454,15 @@ async fn api_server_clear_bad_commits(
     if let Err(r) = require_local_admin_request(&state, peer, &headers, true) {
         return r;
     }
-    let cleared = state.updater.clear_bad_commits(&q.commit);
-    let remaining: Vec<String> = state.updater.load_bad_commits().into_iter().collect();
+    let updater = Arc::clone(&state.updater);
+    let commit = q.commit;
+    let (cleared, remaining) = tokio::task::spawn_blocking(move || {
+        let cleared = updater.clear_bad_commits(&commit);
+        let remaining: Vec<String> = updater.load_bad_commits().into_iter().collect();
+        (cleared, remaining)
+    })
+    .await
+    .unwrap_or_else(|_| (Vec::new(), Vec::new()));
     no_store_admin_json(json!({"ok": true, "cleared": cleared, "remaining": remaining}))
 }
 
@@ -1414,9 +1470,9 @@ async fn api_server_clear_bad_commits(
 // HTML UI, Guide, Downloads & Version
 // ---------------------------------------------------------------------------
 
-fn read_version_name(state: &AppState, filename: &str) -> String {
+async fn read_version_name(state: &AppState, filename: &str) -> String {
     let p = state.server_dir.join(filename);
-    if let Ok(raw) = fs::read_to_string(&p) {
+    if let Ok(raw) = tokio::fs::read_to_string(&p).await {
         if let Ok(v) = serde_json::from_str::<Value>(&raw) {
             if let Some(vn) = v.get("version_name").and_then(|x| x.as_str()) {
                 return vn.to_string();
@@ -1428,15 +1484,13 @@ fn read_version_name(state: &AppState, filename: &str) -> String {
 
 async fn landing_page(State(state): State<Arc<AppState>>) -> Response {
     let p = state.static_dir.join("landing.html");
-    let mut html = fs::read_to_string(&p).unwrap_or_else(|_| "<h1>Custroll</h1>".to_string());
-    html = html.replace(
-        "{{WINDOWS_VERSION}}",
-        &read_version_name(&state, "windows_version.json"),
-    );
-    html = html.replace(
-        "{{ANDROID_VERSION}}",
-        &read_version_name(&state, "version.json"),
-    );
+    let mut html = tokio::fs::read_to_string(&p)
+        .await
+        .unwrap_or_else(|_| "<h1>Custroll</h1>".to_string());
+    let win_ver = read_version_name(&state, "windows_version.json").await;
+    let and_ver = read_version_name(&state, "version.json").await;
+    html = html.replace("{{WINDOWS_VERSION}}", &win_ver);
+    html = html.replace("{{ANDROID_VERSION}}", &and_ver);
     html = html.replace("{{GITHUB_REPO}}", &state.github_repo);
     Html(html).into_response()
 }
@@ -1478,17 +1532,48 @@ async fn control_ui(
         }
     }
     let p = state.static_dir.join("control.html");
-    let html = fs::read_to_string(&p).unwrap_or_else(|_| "<h1>Custroll Control</h1>".to_string());
+    let html = tokio::fs::read_to_string(&p)
+        .await
+        .unwrap_or_else(|_| "<h1>Custroll Control</h1>".to_string());
     let mut resp = Html(html).into_response();
-    resp.headers_mut().insert(
+    let h = resp.headers_mut();
+    h.insert(
         HeaderName::from_static("x-robots-tag"),
         HeaderValue::from_static("noindex, nofollow"),
     );
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(
+            "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+        ),
     );
     apply_2fa_headers(resp, grant.as_ref())
+}
+
+async fn control_js(State(state): State<Arc<AppState>>) -> Response {
+    let p = state.static_dir.join("control.js");
+    match tokio::fs::read_to_string(&p).await {
+        Ok(js) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+                (HeaderName::from_static("x-content-type-options"), "nosniff"),
+            ],
+            js,
+        )
+            .into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn api_version(State(state): State<Arc<AppState>>) -> Response {
@@ -1497,7 +1582,7 @@ async fn api_version(State(state): State<Arc<AppState>>) -> Response {
         state.github_repo
     );
     let vf = state.server_dir.join("version.json");
-    if let Ok(raw) = fs::read_to_string(&vf) {
+    if let Ok(raw) = tokio::fs::read_to_string(&vf).await {
         if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
             if let Some(obj) = v.as_object_mut() {
                 obj.entry("apk_url".to_string())
@@ -1517,10 +1602,10 @@ async fn api_version(State(state): State<Arc<AppState>>) -> Response {
 
 async fn download_apk(State(state): State<Arc<AppState>>) -> Response {
     let mut p = state.server_dir.join("custroll.apk");
-    if !p.exists() {
+    if !tokio::fs::try_exists(&p).await.unwrap_or(false) {
         p = state.server_dir.join("android-ai-bridge-debug.apk");
     }
-    if let Ok(bytes) = fs::read(&p) {
+    if let Ok(bytes) = tokio::fs::read(&p).await {
         return (
             StatusCode::OK,
             [
@@ -1544,7 +1629,7 @@ async fn api_windows_version(State(state): State<Arc<AppState>>) -> Response {
         state.github_repo
     );
     let vf = state.server_dir.join("windows_version.json");
-    if let Ok(raw) = fs::read_to_string(&vf) {
+    if let Ok(raw) = tokio::fs::read_to_string(&vf).await {
         if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
             if let Some(obj) = v.as_object_mut() {
                 obj.entry("exe_url".to_string())
@@ -1564,7 +1649,7 @@ async fn api_windows_version(State(state): State<Arc<AppState>>) -> Response {
 
 async fn download_windows(State(state): State<Arc<AppState>>) -> Response {
     let p = state.server_dir.join("Custroll.exe");
-    if let Ok(bytes) = fs::read(&p) {
+    if let Ok(bytes) = tokio::fs::read(&p).await {
         return (
             StatusCode::OK,
             [
@@ -2668,12 +2753,14 @@ async fn api_upload_file(
         Ok(c) => c,
         Err(r) => return r,
     };
+    let limit = max_file_size_bytes();
     let mut content: Option<Vec<u8>> = None;
+    let mut file_too_large = false;
     let mut filename = "file.bin".to_string();
     let mut mime = "application/octet-stream".to_string();
     let mut device_id: Option<String> = None;
 
-    while let Ok(Some(field)) = multipart.next_field().await {
+    while let Ok(Some(mut field)) = multipart.next_field().await {
         let name = field.name().unwrap_or("").to_string();
         if name == "file" {
             if let Some(fn_s) = field.file_name() {
@@ -2682,8 +2769,17 @@ async fn api_upload_file(
             if let Some(ct) = field.content_type() {
                 mime = ct.to_string();
             }
-            if let Ok(bytes) = field.bytes().await {
-                content = Some(bytes.to_vec());
+            let mut buf = Vec::new();
+            while let Ok(Some(chunk)) = field.chunk().await {
+                if buf.len().saturating_add(chunk.len()) > limit {
+                    file_too_large = true;
+                    buf.clear();
+                    break;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            if !file_too_large {
+                content = Some(buf);
             }
         } else if name == "device_id" {
             if let Ok(txt) = field.text().await {
@@ -2715,15 +2811,28 @@ async fn api_upload_file(
         grant,
     };
 
+    if file_too_large {
+        return json_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({"detail": format!("File too large (max {})", max_file_size_label(limit))}),
+        );
+    }
     let bytes = content.unwrap_or_default();
     if bytes.is_empty() {
         return json_err(StatusCode::BAD_REQUEST, json!({"detail": "Uploaded file is empty"}));
     }
-    if bytes.len() > 50 * 1024 * 1024 {
-        return json_err(StatusCode::PAYLOAD_TOO_LARGE, json!({"detail": "File too large (max 50 MB)"}));
+    if bytes.len() > limit {
+        return json_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({"detail": format!("File too large (max {})", max_file_size_label(limit))}),
+        );
     }
 
-    let cached = match state.file_cache.put(&auth.owner_code, &filename, &bytes, &mime) {
+    let cached = match state
+        .file_cache
+        .put_async(auth.owner_code.clone(), filename, bytes, mime)
+        .await
+    {
         Ok(c) => c,
         Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, json!({"detail": e.to_string()})),
     };
@@ -2744,7 +2853,7 @@ async fn api_upload_file(
         60.0,
     )
     .await;
-    state.file_cache.delete(&cached.file_id);
+    state.file_cache.delete_async(cached.file_id).await;
     match res {
         Ok(v) => ok_json(v, auth.grant.as_ref()),
         Err(r) => r,
@@ -2762,7 +2871,15 @@ async fn api_upload_file_base64(
         Ok(a) => a,
         Err(r) => return r,
     };
+    let limit = max_file_size_bytes();
     let b64 = req.get("content_base64").and_then(|v| v.as_str()).unwrap_or("");
+    let max_b64_len = (limit / 3 + 2).saturating_mul(4).saturating_add(16);
+    if b64.len() > max_b64_len {
+        return json_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({"detail": format!("File too large (max {})", max_file_size_label(limit))}),
+        );
+    }
     let content = match B64.decode(b64.as_bytes()) {
         Ok(b) => b,
         Err(e) => return json_err(StatusCode::BAD_REQUEST, json!({"detail": format!("Invalid base64: {e}")})),
@@ -2770,12 +2887,19 @@ async fn api_upload_file_base64(
     if content.is_empty() {
         return json_err(StatusCode::BAD_REQUEST, json!({"detail": "File content is empty"}));
     }
-    if content.len() > 50 * 1024 * 1024 {
-        return json_err(StatusCode::PAYLOAD_TOO_LARGE, json!({"detail": "File too large (max 50 MB)"}));
+    if content.len() > limit {
+        return json_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({"detail": format!("File too large (max {})", max_file_size_label(limit))}),
+        );
     }
-    let filename = req.get("filename").and_then(|v| v.as_str()).unwrap_or("file.bin");
-    let mime = req.get("mime_type").and_then(|v| v.as_str()).unwrap_or("application/octet-stream");
-    let cached = match state.file_cache.put(&auth.owner_code, filename, &content, mime) {
+    let filename = req.get("filename").and_then(|v| v.as_str()).unwrap_or("file.bin").to_string();
+    let mime = req.get("mime_type").and_then(|v| v.as_str()).unwrap_or("application/octet-stream").to_string();
+    let cached = match state
+        .file_cache
+        .put_async(auth.owner_code.clone(), filename, content, mime)
+        .await
+    {
         Ok(c) => c,
         Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, json!({"detail": e.to_string()})),
     };
@@ -2796,7 +2920,7 @@ async fn api_upload_file_base64(
         60.0,
     )
     .await;
-    state.file_cache.delete(&cached.file_id);
+    state.file_cache.delete_async(cached.file_id).await;
     match res {
         Ok(v) => ok_json(v, auth.grant.as_ref()),
         Err(r) => r,
@@ -2813,7 +2937,11 @@ async fn api_fetch_cached_file(
         Ok(d) => d,
         Err(r) => return r,
     };
-    let Some((item, data)) = state.file_cache.pop_for_owner(&file_id, &dev.owner_code) else {
+    let Some((item, data)) = state
+        .file_cache
+        .pop_for_owner_async(file_id, dev.owner_code)
+        .await
+    else {
         return json_err(
             StatusCode::NOT_FOUND,
             json!({"detail": "Cached file not found or already deleted"}),
@@ -2876,8 +3004,12 @@ async fn api_push_cached_file(
         Ok(d) => d,
         Err(r) => return r,
     };
-    if body.len() > 50 * 1024 * 1024 {
-        return json_err(StatusCode::PAYLOAD_TOO_LARGE, json!({"detail": "File too large (max 50 MB)"}));
+    let limit = max_file_size_bytes();
+    if body.len() > limit {
+        return json_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({"detail": format!("File too large (max {})", max_file_size_label(limit))}),
+        );
     }
     let filename = {
         let s = header_str(&headers, "x-filename");
@@ -2894,7 +3026,8 @@ async fn api_push_cached_file(
     };
     match state
         .file_cache
-        .complete_pull(&transfer_id, &dev.owner_code, &filename, &body, &mime)
+        .complete_pull_async(transfer_id, dev.owner_code, filename, body.to_vec(), mime)
+        .await
     {
         Some(item) => Json(json!({"ok": true, "size_bytes": item.size_bytes})).into_response(),
         None => json_err(StatusCode::NOT_FOUND, json!({"detail": "Transfer slot not found or expired"})),
@@ -2913,11 +3046,13 @@ async fn api_pull_file(
         Err(r) => return r,
     };
     let path = req.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let limit_i64 = max_file_size_bytes() as i64;
+    let default_pull = (25 * 1024 * 1024_i64).min(limit_i64);
     let max_bytes = req
         .get("max_bytes")
         .and_then(|v| v.as_i64())
-        .unwrap_or(25 * 1024 * 1024)
-        .clamp(1024, 50 * 1024 * 1024);
+        .unwrap_or(default_pull)
+        .clamp(1024, limit_i64);
     let raw = req.get("raw").and_then(|v| v.as_bool()).unwrap_or(false);
 
     let transfer_id = state.file_cache.reserve_pull(&auth.owner_code);
@@ -2937,12 +3072,15 @@ async fn api_pull_file(
     let cmd_val = match res {
         Ok(v) => v,
         Err(r) => {
-            state.file_cache.delete(&transfer_id);
+            state.file_cache.delete_async(transfer_id).await;
             return r;
         }
     };
-    let popped = state.file_cache.pop_for_owner(&transfer_id, &auth.owner_code);
-    state.file_cache.delete(&transfer_id);
+    let popped = state
+        .file_cache
+        .pop_for_owner_async(transfer_id.clone(), auth.owner_code.clone())
+        .await;
+    state.file_cache.delete_async(transfer_id).await;
     let Some((item, data)) = popped else {
         return json_err(
             StatusCode::BAD_GATEWAY,
@@ -3036,28 +3174,53 @@ async fn dispatch_agent_call(
         caller_name
     };
 
+    let limit = max_file_size_bytes();
+    if let Some(ab) = &audio_bytes {
+        if ab.len() > limit {
+            return json_err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                json!({"detail": format!("File too large (max {})", max_file_size_label(limit))}),
+            );
+        }
+    }
+
     if delay_s > 0.0 {
-        let view = state.call_scheduler.schedule_call(
-            Arc::clone(&state.hub),
-            Arc::clone(&state.file_cache),
-            ScheduleCallArgs {
-                owner_code: auth.owner_code.clone(),
-                device_id,
-                public_base_url: base_url,
-                caller_name: clean_caller,
-                message,
-                audio_bytes,
-                audio_filename,
-                audio_mime_type,
-                audio_url,
-                language,
-                speech_rate,
-                ring_timeout_s,
-                auto_hang_up,
-                delay_seconds: delay_s,
-                fire_at,
-            },
-        );
+        let view = match state
+            .call_scheduler
+            .schedule_call(
+                Arc::clone(&state.hub),
+                Arc::clone(&state.file_cache),
+                ScheduleCallArgs {
+                    owner_code: auth.owner_code.clone(),
+                    device_id,
+                    public_base_url: base_url,
+                    caller_name: clean_caller,
+                    message,
+                    audio_bytes,
+                    audio_filename,
+                    audio_mime_type,
+                    audio_url,
+                    language,
+                    speech_rate,
+                    ring_timeout_s,
+                    auto_hang_up,
+                    delay_seconds: delay_s,
+                    fire_at,
+                },
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(msg) => {
+                return apply_2fa_headers(
+                    json_err(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        json!({"ok": false, "error": {"code": "too_many_scheduled_calls", "message": msg}}),
+                    ),
+                    auth.grant.as_ref(),
+                );
+            }
+        };
         let mut data = serde_json::to_value(view).unwrap();
         data["delay_seconds"] = json!((delay_s * 1000.0).round() / 1000.0);
         return ok_json(json!({"ok": true, "data": data}), auth.grant.as_ref());
@@ -3080,7 +3243,7 @@ async fn dispatch_agent_call(
         "wait_for_answer": wait_for_answer,
         "auto_hang_up": auto_hang_up,
     });
-    if let Some(ab) = &audio_bytes {
+    if let Some(ab) = audio_bytes {
         if !ab.is_empty() {
             let fname = if audio_filename.is_empty() {
                 format!("call_{call_id}.mp3")
@@ -3088,11 +3251,15 @@ async fn dispatch_agent_call(
                 audio_filename
             };
             let mime = if audio_mime_type.is_empty() {
-                "audio/mpeg"
+                "audio/mpeg".to_string()
             } else {
-                &audio_mime_type
+                audio_mime_type
             };
-            match state.file_cache.put(&auth.owner_code, &fname, ab, mime) {
+            match state
+                .file_cache
+                .put_async(auth.owner_code.clone(), fname, ab, mime)
+                .await
+            {
                 Ok(cached) => {
                     cmd_params["audio_fetch_url"] =
                         json!(format!("{base_url}/api/files/fetch/{}", cached.file_id));
@@ -3117,7 +3284,7 @@ async fn dispatch_agent_call(
     };
     let res = run_device_cmd(state, auth, "incoming_call", cmd_params, device_id.as_deref(), timeout).await;
     if let Some(cid) = cached_id {
-        state.file_cache.delete(&cid);
+        state.file_cache.delete_async(cid).await;
     }
     match res {
         Ok(val) => {
@@ -3154,12 +3321,23 @@ async fn api_call_user(
         Ok(a) => a,
         Err(r) => return r,
     };
+    let limit = max_file_size_bytes();
     let audio_b64 = req.get("audio_base64").and_then(|v| v.as_str()).unwrap_or("");
     let audio_bytes = if !audio_b64.is_empty() {
+        let max_b64_len = (limit / 3 + 2).saturating_mul(4).saturating_add(16);
+        if audio_b64.len() > max_b64_len {
+            return json_err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                json!({"detail": format!("File too large (max {})", max_file_size_label(limit))}),
+            );
+        }
         match B64.decode(audio_b64.as_bytes()) {
             Ok(b) => {
-                if b.len() > 25 * 1024 * 1024 {
-                    return json_err(StatusCode::PAYLOAD_TOO_LARGE, json!({"detail": "Call audio too large (max 25 MB)"}));
+                if b.len() > limit {
+                    return json_err(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        json!({"detail": format!("File too large (max {})", max_file_size_label(limit))}),
+                    );
                 }
                 Some(b)
             }
@@ -3206,12 +3384,14 @@ async fn api_call_audio(
         Ok(c) => c,
         Err(r) => return r,
     };
+    let limit = max_file_size_bytes();
     let mut fields: HashMap<String, String> = HashMap::new();
     let mut audio_bytes: Option<Vec<u8>> = None;
+    let mut file_too_large = false;
     let mut audio_filename = "agent_voice.mp3".to_string();
     let mut audio_mime = "audio/mpeg".to_string();
 
-    while let Ok(Some(field)) = multipart.next_field().await {
+    while let Ok(Some(mut field)) = multipart.next_field().await {
         let name = field.name().unwrap_or("").to_string();
         if name == "file" {
             if let Some(fn_s) = field.file_name() {
@@ -3220,8 +3400,17 @@ async fn api_call_audio(
             if let Some(ct) = field.content_type() {
                 audio_mime = ct.to_string();
             }
-            if let Ok(b) = field.bytes().await {
-                audio_bytes = Some(b.to_vec());
+            let mut buf = Vec::new();
+            while let Ok(Some(chunk)) = field.chunk().await {
+                if buf.len().saturating_add(chunk.len()) > limit {
+                    file_too_large = true;
+                    buf.clear();
+                    break;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            if !file_too_large {
+                audio_bytes = Some(buf);
             }
         } else if let Ok(txt) = field.text().await {
             fields.insert(name, txt);
@@ -3254,12 +3443,21 @@ async fn api_call_audio(
         grant,
     };
 
+    if file_too_large {
+        return json_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({"detail": format!("File too large (max {})", max_file_size_label(limit))}),
+        );
+    }
     let bytes = audio_bytes.unwrap_or_default();
     if bytes.is_empty() {
         return json_err(StatusCode::BAD_REQUEST, json!({"detail": "Uploaded audio file is empty"}));
     }
-    if bytes.len() > 25 * 1024 * 1024 {
-        return json_err(StatusCode::PAYLOAD_TOO_LARGE, json!({"detail": "Call audio too large (max 25 MB)"}));
+    if bytes.len() > limit {
+        return json_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({"detail": format!("File too large (max {})", max_file_size_label(limit))}),
+        );
     }
 
     let parse_bool = |k: &str, d: bool| {

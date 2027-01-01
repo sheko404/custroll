@@ -85,6 +85,13 @@
       margin-bottom: 12px;
       white-space: pre-wrap;
     }
+    .twofa-banner {
+      display: none;
+      background: #1e3a5f;
+      color: #fde047;
+      font-weight: 600;
+      border-bottom: 1px solid #334155;
+    }
     .tree-list {
       display: flex;
       flex-direction: column;
@@ -122,13 +129,17 @@
       display: none;
     }
     .muted { color: var(--muted); font-size: 0.88rem; }
+    #tokenInput { text-transform: uppercase; letter-spacing: 1px; }
+    #typeNodeId { width: 140px; }
+    .flex1 { flex: 1; }
+    .mb8 { margin-bottom: 8px; }
   </style>
 </head>
 <body>
   <header class="topbar">
     <h1>Custroll</h1>
     <label for="tokenInput" class="muted">8-Char Code:</label>
-    <input id="tokenInput" type="text" placeholder="e.g. K7M9P2X4" maxlength="10" size="12" style="text-transform:uppercase;letter-spacing:1px;" />
+    <input id="tokenInput" type="text" placeholder="e.g. K7M9P2X4" maxlength="10" size="12" autocomplete="off" />
     <label for="deviceSelect" class="muted">Device:</label>
     <select id="deviceSelect" aria-label="Connected Android Device"></select>
     <button type="button" id="connectBtn">Refresh Devices</button>
@@ -137,38 +148,38 @@
   </header>
 
   <div id="statusBox" class="status" role="status" aria-live="polite">Ready. Enter your 8-character code and click Refresh Devices.</div>
-  <div id="twoFaBanner" class="status" role="status" aria-live="polite" style="display:none; background:#1e3a5f; color:#fde047; font-weight:600; border-bottom:1px solid #334155;"></div>
+  <div id="twoFaBanner" class="status twofa-banner" role="status" aria-live="polite"></div>
 
   <main class="grid">
     <section class="panel" aria-label="Accessibility Tree and Actions">
       <h2>Accessibility Tree (Click any item to tap it on phone)</h2>
 
       <div class="controls" aria-label="System navigation actions">
-        <button type="button" class="secondary" onclick="doAction('back')">Back</button>
-        <button type="button" class="secondary" onclick="doAction('home')">Home</button>
-        <button type="button" class="secondary" onclick="doAction('recents')">Recents</button>
-        <button type="button" class="secondary" onclick="doAction('notifications')">Notifications</button>
-        <button type="button" class="secondary" onclick="doAction('scroll_down')">Scroll Down</button>
-        <button type="button" class="secondary" onclick="doAction('scroll_up')">Scroll Up</button>
+        <button type="button" class="secondary" data-action="back">Back</button>
+        <button type="button" class="secondary" data-action="home">Home</button>
+        <button type="button" class="secondary" data-action="recents">Recents</button>
+        <button type="button" class="secondary" data-action="notifications">Notifications</button>
+        <button type="button" class="secondary" data-action="scroll_down">Scroll Down</button>
+        <button type="button" class="secondary" data-action="scroll_up">Scroll Up</button>
       </div>
 
       <div class="controls" aria-label="Type text">
-        <input id="typeNodeId" type="number" placeholder="Node ID (optional)" style="width: 140px;" aria-label="Target node ID" />
-        <input id="typeTextInput" type="text" placeholder="Text to type..." style="flex: 1;" aria-label="Text to type" />
+        <input id="typeNodeId" type="number" placeholder="Node ID (optional)" aria-label="Target node ID" />
+        <input id="typeTextInput" class="flex1" type="text" placeholder="Text to type..." aria-label="Text to type" />
         <button type="button" id="sendTypeBtn">Type Text</button>
       </div>
 
       <div class="controls" aria-label="Launch app">
-        <input id="launchInput" type="text" placeholder="App name or package (e.g. WhatsApp)" style="flex: 1;" aria-label="App name or package" />
+        <input id="launchInput" class="flex1" type="text" placeholder="App name or package (e.g. WhatsApp)" aria-label="App name or package" />
         <button type="button" id="launchBtn">Launch App</button>
       </div>
 
       <div class="controls" aria-label="Send file to phone">
-        <input id="fileInput" type="file" style="flex: 1;" aria-label="File to send to phone" />
+        <input id="fileInput" class="flex1" type="file" aria-label="File to send to phone" />
         <button type="button" id="uploadFileBtn" class="secondary">Send File to Phone</button>
       </div>
 
-      <div id="treeMeta" class="muted" style="margin-bottom: 8px;">No tree loaded yet.</div>
+      <div id="treeMeta" class="muted mb8">No tree loaded yet.</div>
       <div id="treeList" class="tree-list"></div>
     </section>
 
@@ -181,293 +192,6 @@
     </section>
   </main>
 
-  <script>
-    const params = new URLSearchParams(window.location.search);
-    const tokenInput = document.getElementById('tokenInput');
-    const deviceSelect = document.getElementById('deviceSelect');
-    const statusBox = document.getElementById('statusBox');
-    const twoFaBanner = document.getElementById('twoFaBanner');
-    let twoFaExpiresAtMs = 0;
-    let twoFaTimer = null;
-
-    function formatRem(sec) {
-      const s = Math.max(0, Math.floor(sec));
-      const d = Math.floor(s / 86400);
-      const h = Math.floor((s % 86400) / 3600);
-      const m = Math.floor((s % 3600) / 60);
-      const r = s % 60;
-      const parts = [];
-      if (d) parts.push(`${d}d`);
-      if (h) parts.push(`${h}h`);
-      if (m) parts.push(`${m}m`);
-      if (r || !parts.length) parts.push(`${r}s`);
-      return parts.join(' ');
-    }
-
-    function updateTwoFaBanner(remainingSec) {
-      if (remainingSec == null || Number.isNaN(remainingSec)) return;
-      twoFaExpiresAtMs = Date.now() + remainingSec * 1000;
-      const render = () => {
-        const left = Math.max(0, Math.round((twoFaExpiresAtMs - Date.now()) / 1000));
-        if (left <= 0) {
-          twoFaBanner.textContent = 'Temporary 2FA access expired — next request requires re-approval.';
-          if (twoFaTimer) { clearInterval(twoFaTimer); twoFaTimer = null; }
-        } else {
-          twoFaBanner.textContent = `Temporary 2FA access: ${formatRem(left)} left before disconnect.`;
-        }
-        twoFaBanner.style.display = 'block';
-      };
-      render();
-      if (!twoFaTimer) twoFaTimer = setInterval(render, 1000);
-    }
-    const treeList = document.getElementById('treeList');
-    const treeMeta = document.getElementById('treeMeta');
-    const screenshotImg = document.getElementById('screenshotImg');
-    const screenMeta = document.getElementById('screenMeta');
-
-    let lastScreenW = 1080;
-    let lastScreenH = 2400;
-
-    if (localStorage.getItem('bridge_token')) {
-      tokenInput.value = localStorage.getItem('bridge_token');
-    }
-
-    tokenInput.addEventListener('change', () => {
-      localStorage.setItem('bridge_token', tokenInput.value.trim());
-    });
-
-    function setStatus(msg) {
-      statusBox.textContent = msg;
-    }
-
-    function getHeaders() {
-      return {
-        'Authorization': 'Bearer ' + tokenInput.value.trim(),
-        'Content-Type': 'application/json'
-      };
-    }
-
-    function selectedDevice() {
-      return deviceSelect.value || null;
-    }
-
-    async function apiFetch(path, opts = {}) {
-      const res = await fetch(path, {
-        ...opts,
-        headers: { ...getHeaders(), ...(opts.headers || {}) }
-      });
-      const remHdr = res.headers.get('X-Custroll-2FA-Remaining-Seconds');
-      if (remHdr !== null) {
-        updateTwoFaBanner(parseInt(remHdr, 10));
-      }
-      if (!res.ok) {
-        const text = await res.text();
-        throw new Error(`HTTP ${res.status}: ${text}`);
-      }
-      const data = await res.json();
-      if (data && data.two_factor_access && data.two_factor_access.mode === 'timed') {
-        updateTwoFaBanner(data.two_factor_access.remaining_seconds);
-      }
-      return data;
-    }
-
-    async function refreshDevices() {
-      try {
-        const data = await apiFetch('/api/devices');
-        deviceSelect.innerHTML = '';
-        if (!data.devices.length) {
-          const opt = document.createElement('option');
-          opt.value = '';
-          opt.textContent = 'No devices connected';
-          deviceSelect.appendChild(opt);
-          setStatus('Connected to server, but no Android device is online yet.');
-          return;
-        }
-        for (const d of data.devices) {
-          const opt = document.createElement('option');
-          opt.value = d.device_id;
-          opt.textContent = `${d.device_name} (${d.device_id}) - Android ${d.android_version}`;
-          deviceSelect.appendChild(opt);
-        }
-        setStatus(`Found ${data.devices.length} connected device(s).`);
-      } catch (e) {
-        setStatus('Error: ' + e.message);
-      }
-    }
-
-    async function refreshTree() {
-      try {
-        setStatus('Fetching accessibility tree...');
-        const dev = selectedDevice();
-        const qs = dev ? `?device_id=${encodeURIComponent(dev)}` : '';
-        const res = await apiFetch('/api/tree' + qs);
-        if (!res.ok) {
-          const errMsg = typeof res.error === 'object' ? JSON.stringify(res.error) : (res.error || 'Unknown error');
-          setStatus('Tree error: ' + errMsg);
-          return;
-        }
-        const data = res.data || {};
-        lastScreenW = data.screen_width || lastScreenW;
-        lastScreenH = data.screen_height || lastScreenH;
-        const nodes = data.nodes || [];
-        treeMeta.textContent = `App: ${data.package || 'unknown'} | Screen: ${lastScreenW}x${lastScreenH} | Gen: ${data.tree_generation ?? '?'} | Nodes: ${nodes.length}`;
-        treeList.innerHTML = '';
-        for (const n of nodes) {
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = 'node-btn';
-          const label = n.text || n.desc || '(unlabeled)';
-          const flags = [];
-          if (n.clickable) flags.push('clickable');
-          if (n.editable) flags.push('editable');
-          if (n.scrollable) flags.push('scrollable');
-          btn.innerHTML = `<span><strong>[${n.id}]</strong> ${n.role}: ${escapeHtml(label)}</span><span class="badge">@(${n.cx},${n.cy}) ${flags.join(', ')}</span>`;
-          btn.onclick = () => clickNode(n.id, label);
-          treeList.appendChild(btn);
-        }
-        setStatus(`Loaded ${nodes.length} accessibility nodes.`);
-      } catch (e) {
-        setStatus('Error: ' + e.message);
-      }
-    }
-
-    async function clickNode(nodeId, label) {
-      try {
-        setStatus(`Clicking [${nodeId}] ${label}...`);
-        const res = await apiFetch('/api/click', {
-          method: 'POST',
-          body: JSON.stringify({ node_id: nodeId, device_id: selectedDevice() })
-        });
-        setStatus(`Click [${nodeId}] result: ${JSON.stringify(res)}`);
-        setTimeout(refreshTree, 500);
-      } catch (e) {
-        setStatus('Error: ' + e.message);
-      }
-    }
-
-    async function doAction(action) {
-      try {
-        setStatus(`Performing action: ${action}...`);
-        const res = await apiFetch('/api/action', {
-          method: 'POST',
-          body: JSON.stringify({ action, device_id: selectedDevice() })
-        });
-        setStatus(`Action '${action}' result: ${JSON.stringify(res)}`);
-        setTimeout(refreshTree, 500);
-      } catch (e) {
-        setStatus('Error: ' + e.message);
-      }
-    }
-
-    async function takeScreenshot() {
-      try {
-        setStatus('Capturing screenshot...');
-        const dev = selectedDevice();
-        const qs = dev ? `?grid=false&device_id=${encodeURIComponent(dev)}` : '?grid=false';
-        const res = await apiFetch('/api/screenshot' + qs);
-        if (!res.ok) {
-          const errMsg = typeof res.error === 'object' ? JSON.stringify(res.error) : (res.error || 'Unknown error');
-          setStatus('Screenshot error: ' + errMsg);
-          return;
-        }
-        const data = res.data || {};
-        lastScreenW = data.screen_width || lastScreenW;
-        lastScreenH = data.screen_height || lastScreenH;
-        screenshotImg.src = `data:${data.mime_type || 'image/jpeg'};base64,${data.image_base64}`;
-        screenshotImg.style.display = 'block';
-        screenMeta.textContent = `Device screen: ${lastScreenW}x${lastScreenH}. Click anywhere on the image to tap.`;
-        setStatus('Screenshot captured.');
-      } catch (e) {
-        setStatus('Error: ' + e.message);
-      }
-    }
-
-    screenshotImg.addEventListener('click', async (ev) => {
-      const rect = screenshotImg.getBoundingClientRect();
-      const x = Math.round(((ev.clientX - rect.left) / rect.width) * lastScreenW);
-      const y = Math.round(((ev.clientY - rect.top) / rect.height) * lastScreenH);
-      try {
-        setStatus(`Tapping (${x}, ${y})...`);
-        const res = await apiFetch('/api/tap', {
-          method: 'POST',
-          body: JSON.stringify({ x, y, device_id: selectedDevice() })
-        });
-        setStatus(`Tap (${x}, ${y}) result: ${JSON.stringify(res)}`);
-        setTimeout(takeScreenshot, 600);
-      } catch (e) {
-        setStatus('Error: ' + e.message);
-      }
-    });
-
-    document.getElementById('connectBtn').onclick = refreshDevices;
-    document.getElementById('refreshTreeBtn').onclick = refreshTree;
-    document.getElementById('screenshotBtn').onclick = takeScreenshot;
-
-    document.getElementById('sendTypeBtn').onclick = async () => {
-      const text = document.getElementById('typeTextInput').value;
-      const nidRaw = document.getElementById('typeNodeId').value.trim();
-      const payload = { text, device_id: selectedDevice() };
-      if (nidRaw) payload.node_id = parseInt(nidRaw, 10);
-      try {
-        setStatus('Typing text...');
-        const res = await apiFetch('/api/type', { method: 'POST', body: JSON.stringify(payload) });
-        setStatus('Type result: ' + JSON.stringify(res));
-        setTimeout(refreshTree, 500);
-      } catch (e) {
-        setStatus('Error: ' + e.message);
-      }
-    };
-
-    document.getElementById('launchBtn').onclick = async () => {
-      const package_or_name = document.getElementById('launchInput').value.trim();
-      if (!package_or_name) return;
-      try {
-        setStatus(`Launching ${package_or_name}...`);
-        const res = await apiFetch('/api/launch', {
-          method: 'POST',
-          body: JSON.stringify({ package_or_name, device_id: selectedDevice() })
-        });
-        setStatus('Launch result: ' + JSON.stringify(res));
-        setTimeout(refreshTree, 800);
-      } catch (e) {
-        setStatus('Error: ' + e.message);
-      }
-    };
-
-    document.getElementById('uploadFileBtn').onclick = async () => {
-      const input = document.getElementById('fileInput');
-      if (!input.files || !input.files.length) {
-        setStatus('Pick a file first.');
-        return;
-      }
-      const fd = new FormData();
-      fd.append('file', input.files[0]);
-      if (selectedDevice()) fd.append('device_id', selectedDevice());
-      try {
-        setStatus(`Uploading ${input.files[0].name} to phone (auto-deletes from server after delivery)...`);
-        const res = await fetch('/api/files/upload', {
-          method: 'POST',
-          headers: { 'Authorization': 'Bearer ' + tokenInput.value.trim() },
-          body: fd
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
-        setStatus('File sent to phone & deleted from server: ' + JSON.stringify(data));
-        input.value = '';
-      } catch (e) {
-        setStatus('File upload error: ' + e.message);
-      }
-    };
-
-    function escapeHtml(s) {
-      return String(s).replace(/[&<>"']/g, c => ({
-        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-      }[c]));
-    }
-
-    if (tokenInput.value.trim()) {
-      refreshDevices().then(refreshTree);
-    }
-  </script>
+  <script src="/control.js" defer></script>
 </body>
 </html>

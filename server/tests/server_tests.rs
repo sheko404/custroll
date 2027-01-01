@@ -677,3 +677,374 @@ async fn test_update_controls_blocked_from_browsers_and_bad_requests_cannot_brea
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn test_control_page_no_xss_and_strict_csp() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ctrl_html = fs::read_to_string(manifest_dir.join("static").join("control.html")).unwrap();
+    let ctrl_js = fs::read_to_string(manifest_dir.join("static").join("control.js")).unwrap();
+
+    // Neither control.html nor control.js may ever use innerHTML or inline event handlers
+    assert!(!ctrl_html.contains("innerHTML"), "control.html must not use innerHTML");
+    assert!(!ctrl_html.contains("onclick="), "control.html must not use inline onclick=");
+    assert!(!ctrl_js.contains("innerHTML"), "control.js must not use innerHTML");
+    assert!(!ctrl_js.contains("outerHTML"), "control.js must not use outerHTML");
+    assert!(!ctrl_js.contains("insertAdjacentHTML"), "control.js must not use insertAdjacentHTML");
+    assert!(ctrl_js.contains("ALLOWED_IMG_MIMES"), "control.js must allowlist screenshot MIME types");
+
+    let tmp = TempDir::new().unwrap();
+    let (base, _state, handle) = spawn_test_server(tmp.path()).await;
+    fs::write(tmp.path().join("static").join("control.html"), &ctrl_html).unwrap();
+    fs::write(tmp.path().join("static").join("control.js"), &ctrl_js).unwrap();
+
+    let client = reqwest::Client::new();
+    let r_html = client.get(format!("{base}/control")).send().await.unwrap();
+    assert_eq!(r_html.status(), 200);
+    let csp = r_html
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(csp.contains("script-src 'self'"), "CSP must block inline scripts: {csp}");
+    assert!(csp.contains("connect-src 'self'"), "CSP must block external exfiltration: {csp}");
+    assert!(csp.contains("frame-ancestors 'none'"), "CSP must block framing: {csp}");
+    assert_eq!(
+        r_html.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+
+    let r_js = client.get(format!("{base}/control.js")).send().await.unwrap();
+    assert_eq!(r_js.status(), 200);
+    assert!(r_js.text().await.unwrap().contains("ALLOWED_IMG_MIMES"));
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn test_cancelled_command_drains_cleanly_and_stalled_reader_queue_is_bounded() {
+    use custroll_server::device_hub::DeviceHub;
+    use tokio::sync::{mpsc, watch};
+
+    // 1. Aborting an in-flight command (like a cancelled scheduled call) MUST release active_commands & pending
+    let hub = Arc::new(DeviceHub::new());
+    let (tx, mut rx) = mpsc::channel(16);
+    let (disc_tx, _disc_rx) = watch::channel(false);
+    let _sess = hub
+        .register("OWN11111", "dev-cancel", "Phone", tx, disc_tx, false, "15", 1080, 2400)
+        .await;
+
+    let hub_c = Arc::clone(&hub);
+    let cmd_task = tokio::spawn(async move {
+        let _ = hub_c
+            .send_command("OWN11111", "incoming_call", json!({}), Some("dev-cancel"), 60.0, "", None)
+            .await;
+    });
+
+    // Wait until the command frame arrives on the device channel
+    let mut saw_cmd = false;
+    for _ in 0..10 {
+        if let Ok(Some(axum::extract::ws::Message::Text(t))) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+        {
+            if t.contains("\"incoming_call\"") {
+                saw_cmd = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_cmd, "Expected incoming_call command frame");
+    assert_eq!(hub.in_flight_count().await, 1);
+
+    // Abort the calling task mid-await (exactly what CallScheduler::cancel_scheduled does!)
+    cmd_task.abort();
+    let _ = cmd_task.await;
+
+    // In-flight count MUST immediately drop to 0 and drain MUST succeed!
+    assert_eq!(hub.in_flight_count().await, 0);
+    assert!(hub.wait_for_drain(0.5, 0.02).await);
+
+    // 2. Bounded outbound queue: a device that stops reading hits capacity and signals disconnect (level-triggered!)
+    let (tx_slow, _rx_unread) = mpsc::channel(4);
+    let (disc_slow_tx, disc_slow_rx) = watch::channel(false);
+    let sess_slow = hub
+        .register("OWN22222", "dev-slow", "SlowPhone", tx_slow, disc_slow_tx, false, "15", 1080, 2400)
+        .await;
+
+    let mut failed_full = false;
+    for i in 0..16 {
+        if sess_slow.send_json(&json!({"type": "ping", "seq": i})).is_err() {
+            failed_full = true;
+            break;
+        }
+    }
+    assert!(failed_full, "Bounded queue must reject sends when reader stops draining");
+    assert!(*disc_slow_rx.borrow(), "disconnect watch channel must be true when outbound queue overflows");
+}
+
+#[tokio::test]
+async fn test_unified_file_size_limit_and_async_health() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine;
+
+    struct EnvReset(&'static str);
+    impl Drop for EnvReset {
+        fn drop(&mut self) {
+            std::env::remove_var(self.0);
+        }
+    }
+    std::env::set_var("CUSTROLL_MAX_FILE_BYTES", "2048");
+    let _guard = EnvReset("CUSTROLL_MAX_FILE_BYTES");
+
+    let tmp = TempDir::new().unwrap();
+    let (base, state, handle) = spawn_test_server(tmp.path()).await;
+    let client = reqwest::Client::new();
+
+    // Pair a device and disable 2FA for direct endpoint testing
+    let paired: Value = client
+        .post(format!("{base}/api/devices/pair"))
+        .header("X-Custroll-Pairing-Secret", "cpair_rust_unit_secret_12345")
+        .json(&json!({"label": "LimitPhone", "device_id": "dev-limit"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code = paired["code"].as_str().unwrap().to_string();
+    let secret = paired["device_secret"].as_str().unwrap().to_string();
+
+    let r_2fa = client
+        .post(format!("{base}/api/2fa/settings"))
+        .header("X-Custroll-Device-Secret", &secret)
+        .json(&json!({"enabled": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_2fa.status(), 200);
+
+    let big_bytes = vec![0x42u8; 3000];
+    let big_b64 = B64.encode(&big_bytes);
+
+    // 1. /api/files/upload_base64 rejects > limit with 413
+    let r_b64 = client
+        .post(format!("{base}/api/files/upload_base64"))
+        .header("Authorization", format!("Bearer {code}"))
+        .json(&json!({"filename": "big.bin", "content_base64": big_b64}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_b64.status(), 413, "upload_base64 must enforce unified limit");
+
+    let make_multipart_body = |filename: &str, data: &[u8]| -> (String, Vec<u8>) {
+        let boundary = "custrolltestboundary999";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(data);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        (format!("multipart/form-data; boundary={boundary}"), body)
+    };
+
+    // 2. /api/files/upload (multipart) rejects > limit with 413
+    let (ct_upload, mp_upload) = make_multipart_body("big.bin", &big_bytes);
+    let r_mp = client
+        .post(format!("{base}/api/files/upload"))
+        .header("Authorization", format!("Bearer {code}"))
+        .header("Content-Type", ct_upload)
+        .body(mp_upload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_mp.status(), 413, "multipart /api/files/upload must enforce unified limit");
+
+    // 3. /api/files/push/:id rejects > limit with 413
+    let tid = state.file_cache.reserve_pull(&code);
+    let r_push = client
+        .post(format!("{base}/api/files/push/{tid}"))
+        .header("X-Custroll-Device-Secret", &secret)
+        .body(big_bytes.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_push.status(), 413, "/api/files/push must enforce unified limit");
+
+    // 4. /api/call (JSON audio_base64) rejects > limit with 413 (same limit, not 25 MB!)
+    let r_call = client
+        .post(format!("{base}/api/call"))
+        .header("Authorization", format!("Bearer {code}"))
+        .json(&json!({"audio_base64": big_b64}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_call.status(), 413, "/api/call must enforce unified limit");
+
+    // 5. /api/call/audio (multipart) rejects > limit with 413
+    let (ct_audio, mp_audio) = make_multipart_body("voice.mp3", &big_bytes);
+    let r_call_audio = client
+        .post(format!("{base}/api/call/audio"))
+        .header("Authorization", format!("Bearer {code}"))
+        .header("Content-Type", ct_audio)
+        .body(mp_audio)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_call_audio.status(), 413, "/api/call/audio must enforce unified limit");
+
+    // 6. MCP send_file_to_phone rejects > limit
+    let r_mcp_file: Value = client
+        .post(format!("{base}/mcp/"))
+        .header("Authorization", format!("Bearer {code}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "send_file_to_phone",
+                "arguments": {"filename": "big.bin", "content_base64": big_b64}
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_mcp_file["result"]["isError"], true, "MCP send_file_to_phone must reject oversized file: {r_mcp_file}");
+
+    // 7. MCP call_user rejects > limit
+    let r_mcp_call: Value = client
+        .post(format!("{base}/mcp/"))
+        .header("Authorization", format!("Bearer {code}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "call_user",
+                "arguments": {"audio_base64": big_b64}
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_mcp_call["result"]["isError"], true, "MCP call_user must reject oversized audio: {r_mcp_call}");
+
+    // 8. Async FileRelayCache put/pop works cleanly off Tokio worker and rejects > limit
+    let err = state
+        .file_cache
+        .put_async(code.clone(), "too_big.bin".into(), big_bytes, "application/octet-stream".into())
+        .await;
+    assert!(err.is_err());
+    let ok_item = state
+        .file_cache
+        .put_async(code.clone(), "ok.bin".into(), vec![1, 2, 3], "application/octet-stream".into())
+        .await
+        .unwrap();
+    let (_, popped) = state
+        .file_cache
+        .pop_for_owner_async(ok_item.file_id, code.clone())
+        .await
+        .unwrap();
+    assert_eq!(popped, vec![1, 2, 3]);
+
+    // 9. /health remains healthy and responsive with offloaded checks
+    let r_h = client.get(format!("{base}/health")).send().await.unwrap();
+    assert_eq!(r_h.status(), 200);
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn test_scheduled_calls_and_geo_cache_caps() {
+    use custroll_server::call_scheduler::{CallScheduler, ScheduleCallArgs};
+    use custroll_server::device_hub::DeviceHub;
+
+    // 1. CallScheduler enforces per-owner scheduled cap AND global cap
+    let sched = Arc::new(CallScheduler::with_limits(2, 3));
+    let hub = Arc::new(DeviceHub::new());
+    let fcache = Arc::new(FileRelayCache::new());
+
+    let mk_args = |owner: &str| ScheduleCallArgs {
+        owner_code: owner.to_string(),
+        device_id: None,
+        public_base_url: "http://127.0.0.1:8000".to_string(),
+        caller_name: "Bot".to_string(),
+        message: "Ping".to_string(),
+        audio_bytes: None,
+        audio_filename: String::new(),
+        audio_mime_type: String::new(),
+        audio_url: String::new(),
+        language: String::new(),
+        speech_rate: 1.0,
+        ring_timeout_s: 15,
+        auto_hang_up: true,
+        delay_seconds: 300.0,
+        fire_at: 9999999999.0,
+    };
+
+    let c1 = sched
+        .schedule_call(Arc::clone(&hub), Arc::clone(&fcache), mk_args("OWNER111"))
+        .await
+        .unwrap();
+    let c2 = sched
+        .schedule_call(Arc::clone(&hub), Arc::clone(&fcache), mk_args("OWNER111"))
+        .await
+        .unwrap();
+    // 3rd scheduled call for same owner must be rejected (per-owner cap = 2)
+    let err_owner = sched
+        .schedule_call(Arc::clone(&hub), Arc::clone(&fcache), mk_args("OWNER111"))
+        .await;
+    assert!(err_owner.is_err(), "Per-owner scheduled call cap must reject excess calls");
+
+    // Different owner can take the 3rd global slot, 4th must be rejected (global cap = 3)
+    let c3 = sched
+        .schedule_call(Arc::clone(&hub), Arc::clone(&fcache), mk_args("OWNER222"))
+        .await
+        .unwrap();
+    let err_global = sched
+        .schedule_call(Arc::clone(&hub), Arc::clone(&fcache), mk_args("OWNER333"))
+        .await;
+    assert!(err_global.is_err(), "Global scheduled call cap must reject when all slots active");
+    assert_eq!(sched.total_calls_len(), 3);
+
+    // Cancelling one frees a slot for OWNER111 (evicting the finished/cancelled entry if needed)
+    let (found, was_sched) = sched.cancel_scheduled("OWNER111", &c1.call_id).unwrap();
+    assert!(found && was_sched);
+    let c4 = sched
+        .schedule_call(Arc::clone(&hub), Arc::clone(&fcache), mk_args("OWNER111"))
+        .await
+        .unwrap();
+    assert!(sched.total_calls_len() <= 3);
+
+    // Clean up background timer tasks
+    let _ = sched.cancel_scheduled("OWNER111", &c2.call_id);
+    let _ = sched.cancel_scheduled("OWNER222", &c3.call_id);
+    let _ = sched.cancel_scheduled("OWNER111", &c4.call_id);
+
+    // 2. TwoFactorManager::geo_cache enforces cap: prunes expired first, then evicts oldest
+    let tmp = TempDir::new().unwrap();
+    let tf = TwoFactorManager::new(tmp.path().join("tf_cap.json"), Some(86400))
+        .with_max_geo_cache_entries(3);
+    tf.insert_geo_cache_entry("1.1.1.1".into(), 100.0, "Oldest".into());
+    tf.insert_geo_cache_entry("2.2.2.2".into(), 200.0, "Middle".into());
+    tf.insert_geo_cache_entry("3.3.3.3".into(), 300.0, "Newest".into());
+    assert_eq!(tf.geo_cache_len(), 3);
+
+    // Inserting a 4th fresh entry within TTL evicts "1.1.1.1" (oldest)
+    tf.insert_geo_cache_entry("4.4.4.4".into(), 350.0, "Fourth".into());
+    assert_eq!(tf.geo_cache_len(), 3);
+    assert!(tf.geo_cache_get("1.1.1.1").is_none());
+    assert_eq!(tf.geo_cache_get("4.4.4.4").as_deref(), Some("Fourth"));
+
+    // Inserting after TTL (>3600s later) prunes all expired entries
+    tf.insert_geo_cache_entry("5.5.5.5".into(), 5000.0, "Fresh".into());
+    assert_eq!(tf.geo_cache_len(), 1);
+    assert_eq!(tf.geo_cache_get("5.5.5.5").as_deref(), Some("Fresh"));
+}

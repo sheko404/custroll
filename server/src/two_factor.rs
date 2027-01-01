@@ -23,6 +23,8 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 pub const MAX_DURATION_SECONDS: u64 = 365 * 86400;
+pub const MAX_GEO_CACHE_ENTRIES: usize = 4096;
+pub const GEO_CACHE_TTL_SECONDS: f64 = 3600.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimedGrant {
@@ -119,6 +121,7 @@ pub struct TwoFactorManager {
     pub path: PathBuf,
     pub allow_always_ttl_seconds: u64,
     pub default_timeout_sec: f64,
+    pub max_geo_cache_entries: usize,
     inner: Mutex<TwoFactorInner>,
     http: reqwest::Client,
 }
@@ -300,6 +303,11 @@ impl TwoFactorManager {
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
             .unwrap_or(60.0);
+        let max_geo = std::env::var("CUSTROLL_MAX_GEO_CACHE")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(MAX_GEO_CACHE_ENTRIES);
         let http = reqwest::Client::builder()
             .timeout(Duration::from_millis(1500))
             .build()
@@ -308,6 +316,7 @@ impl TwoFactorManager {
             path,
             allow_always_ttl_seconds: ttl,
             default_timeout_sec: timeout_sec,
+            max_geo_cache_entries: max_geo,
             inner: Mutex::new(TwoFactorInner {
                 enabled_codes: HashMap::new(),
                 enabled_devices: HashMap::new(),
@@ -320,6 +329,47 @@ impl TwoFactorManager {
         };
         mgr.load();
         mgr
+    }
+
+    pub fn with_max_geo_cache_entries(mut self, cap: usize) -> Self {
+        self.max_geo_cache_entries = cap.max(1);
+        self
+    }
+
+    pub fn geo_cache_len(&self) -> usize {
+        lock_unpoisoned(&self.inner).geo_cache.len()
+    }
+
+    pub fn geo_cache_get(&self, ip: &str) -> Option<String> {
+        lock_unpoisoned(&self.inner)
+            .geo_cache
+            .get(ip)
+            .map(|(_, loc)| loc.clone())
+    }
+
+    pub fn insert_geo_cache_entry(&self, ip: String, now: f64, location: String) {
+        let mut inner = lock_unpoisoned(&self.inner);
+        let cap = self.max_geo_cache_entries.max(1);
+        if inner.geo_cache.len() >= cap && !inner.geo_cache.contains_key(&ip) {
+            // 1. Prune expired entries first
+            inner
+                .geo_cache
+                .retain(|_, (ts, _)| now - *ts < GEO_CACHE_TTL_SECONDS);
+            // 2. If still at/over capacity, evict the oldest entries by timestamp
+            if inner.geo_cache.len() >= cap {
+                let mut entries: Vec<(String, f64)> = inner
+                    .geo_cache
+                    .iter()
+                    .map(|(k, (ts, _))| (k.clone(), *ts))
+                    .collect();
+                entries.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                let to_evict = inner.geo_cache.len() - cap + 1;
+                for (old_ip, _) in entries.into_iter().take(to_evict) {
+                    inner.geo_cache.remove(&old_ip);
+                }
+            }
+        }
+        inner.geo_cache.insert(ip, (now, location));
     }
 
     fn dev_key(owner_code: &str, device_id: &str) -> String {
@@ -762,7 +812,7 @@ impl TwoFactorManager {
         {
             let inner = lock_unpoisoned(&self.inner);
             if let Some((ts, loc)) = inner.geo_cache.get(&ip_str) {
-                if now - *ts < 3600.0 {
+                if now - *ts < GEO_CACHE_TTL_SECONDS {
                     return loc.clone();
                 }
             }
@@ -811,9 +861,7 @@ impl TwoFactorManager {
             }
         }
 
-        lock_unpoisoned(&self.inner)
-            .geo_cache
-            .insert(ip_str, (now, location.clone()));
+        self.insert_geo_cache_entry(ip_str, now, location.clone());
         location
     }
 
