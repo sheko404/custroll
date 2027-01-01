@@ -43,7 +43,7 @@ jobs:
           AUTO_UPDATE_ENABLED: "0"
           TWO_FACTOR_GEOIP_ENABLED: "0"
         run: |
-          rm -f codes.json two_factor.json audit.jsonl audit.jsonl.* last_update_notice.json
+          rm -f codes.json two_factor.json audit.jsonl audit.jsonl.* last_update_notice.json pending_restart.json bad_commits.json boot_sentinel.json
           uvicorn main:app --host 127.0.0.1 --port 18765 &
           SERVER_PID=$!
           trap 'kill $SERVER_PID 2>/dev/null || true; rm -f codes.json two_factor.json audit.jsonl audit.jsonl.* last_update_notice.json' EXIT
@@ -62,7 +62,7 @@ jobs:
           AUTO_UPDATE_ENABLED: "0"
           TWO_FACTOR_GEOIP_ENABLED: "0"
         run: |
-          rm -f codes.json two_factor.json audit.jsonl audit.jsonl.* last_update_notice.json
+          rm -f codes.json two_factor.json audit.jsonl audit.jsonl.* last_update_notice.json pending_restart.json bad_commits.json boot_sentinel.json
           uvicorn main:app --host 127.0.0.1 --port 18766 &
           SERVER_PID=$!
           trap 'kill $SERVER_PID 2>/dev/null || true; rm -f codes.json two_factor.json audit.jsonl audit.jsonl.* last_update_notice.json' EXIT

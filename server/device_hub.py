@@ -117,6 +117,16 @@ class DeviceHub:
     def total_connected(self) -> int:
         return len(self._devices)
 
+    async def ping_health(self, timeout: float = 1.0) -> bool:
+        """Verify the DeviceHub asyncio lock and registry are responsive."""
+        try:
+            async with asyncio.timeout(timeout):
+                async with self._lock:
+                    _ = len(self._devices)
+            return True
+        except Exception:
+            return False
+
     def in_flight_count(self) -> int:
         """Return total number of currently in-flight commands across all connected devices."""
         return sum(max(sess.active_commands, len(sess.pending)) for sess in self._devices.values())

@@ -9,21 +9,24 @@ Automatic periodic self-updater for the Custroll bridge server.
   automatically if any syntax error or dependency install failure occurs.
 - Never restarts while a command is in flight: waits for the active command queue to drain.
   If drain times out, persists `pending_restart.json` and retries restarting on the next cycle.
-- Only writes `last_update_notice.json` and notifies devices (`server_updated`) AFTER the
-  restart has actually completed and passed the post-restart health check.
-- If the post-restart health check fails, automatically rolls back to the previous commit,
-  logs the failure, flushes the audit log, and triggers a recovery restart.
+- Restarts reliably both under systemd (graceful SIGTERM) AND standalone without a supervisor
+  by spawning a detached restarter process before shutting down (never relying on `atexit`,
+  which uvicorn bypasses when re-raising SIGTERM).
+- Probes `/health` on the server's actual bound port. A probe that cannot connect because
+  nothing is listening logs a warning instead of rolling back; an actual unhealthy response
+  triggers `git reset --hard <old_commit>`, and only clears `pending_restart.json` and records
+  `bad_commits.json` if the rollback actually succeeded.
 """
 from __future__ import annotations
 
 import asyncio
-import atexit
 import hashlib
 import json
 import logging
 import os
 import re
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -31,10 +34,72 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
+import boot_sentinel
+
 logger = logging.getLogger("custroll.self_updater")
 
 SERVER_DIR = Path(__file__).resolve().parent
 NOTICE_MAX_AGE_SECONDS = 7 * 86400
+
+_DETACHED_RESTARTER_SCRIPT = r"""
+import os, subprocess, sys, time
+from pathlib import Path
+
+old_pid = int(sys.argv[1])
+cwd = sys.argv[2]
+sentinel_path = Path(sys.argv[3])
+cmd = sys.argv[4:]
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        h = ctypes.windll.kernel32.OpenProcess(0x100000, False, pid)
+        if not h:
+            return False
+        res = ctypes.windll.kernel32.WaitForSingleObject(h, 50)
+        ctypes.windll.kernel32.CloseHandle(h)
+        return res != 0
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+deadline = time.monotonic() + 15.0
+while time.monotonic() < deadline and pid_alive(old_pid):
+    time.sleep(0.1)
+time.sleep(0.25)
+
+popen_kwargs = {
+    "cwd": cwd,
+    "stdin": subprocess.DEVNULL,
+    "stdout": subprocess.DEVNULL,
+    "stderr": subprocess.DEVNULL,
+    "close_fds": True,
+}
+if os.name == "nt":
+    popen_kwargs["creationflags"] = (
+        getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+        | getattr(subprocess, "DETACHED_PROCESS", 0x8)
+    )
+else:
+    popen_kwargs["start_new_session"] = True
+
+proc = subprocess.Popen(cmd, **popen_kwargs)
+# Watch briefly for an immediate boot crash while boot_sentinel.json is still present:
+# if the new commit dies before reaching /health, relaunch once so boot_sentinel rolls it back.
+watch_end = time.monotonic() + 5.0
+while time.monotonic() < watch_end:
+    rc = proc.poll()
+    if rc is not None:
+        if rc != 0 and sentinel_path.exists():
+            time.sleep(0.25)
+            subprocess.Popen(cmd, **popen_kwargs)
+        break
+    time.sleep(0.2)
+"""
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -71,6 +136,40 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     except OSError:
         pass
     os.replace(tmp, path)
+
+
+def _parse_port_from_argv(argv: list[str] | None = None) -> int | None:
+    args = sys.argv if argv is None else argv
+    for idx, arg in enumerate(args):
+        if arg in ("--port", "-p") and idx + 1 < len(args):
+            try:
+                p = int(args[idx + 1])
+                if 1 <= p <= 65535:
+                    return p
+            except ValueError:
+                pass
+        elif arg.startswith("--port="):
+            try:
+                p = int(arg.split("=", 1)[1])
+                if 1 <= p <= 65535:
+                    return p
+            except ValueError:
+                pass
+    return None
+
+
+def _build_restart_command(argv: list[str] | None = None, executable: str | None = None) -> list[str]:
+    args = list(sys.argv if argv is None else argv)
+    exe = executable or sys.executable
+    if not args:
+        return [exe]
+    first = args[0]
+    if first.lower().endswith(".exe"):
+        return args
+    p = Path(first)
+    if p.name == "__main__.py" and "uvicorn" in [part.lower() for part in p.parts]:
+        return [exe, "-m", "uvicorn", *args[1:]]
+    return [exe, *args]
 
 
 async def _run_cmd(cmd: list[str], cwd: Path, timeout: float = 120.0) -> tuple[int, str, str]:
@@ -120,6 +219,8 @@ class ServerAutoUpdater:
         self.notice_path = self.server_dir / "last_update_notice.json"
         self.pending_restart_path = self.server_dir / "pending_restart.json"
         self.bad_commits_path = self.server_dir / "bad_commits.json"
+        self.boot_sentinel_path = self.server_dir / "boot_sentinel.json"
+
         # Enabled by default; one-line switch AUTO_UPDATE_ENABLED=0 turns it off
         self.enabled = _env_bool("AUTO_UPDATE_ENABLED", True) if enabled is None else enabled
         raw_interval = int(os.getenv("AUTO_UPDATE_INTERVAL_SECONDS", "300")) if interval_seconds is None else int(interval_seconds)
@@ -137,12 +238,12 @@ class ServerAutoUpdater:
             if drain_timeout_seconds is None
             else max(0.1, float(drain_timeout_seconds))
         )
-        default_port = os.getenv("PORT", "8765").strip() or "8765"
-        self.health_check_url = (
-            os.getenv("AUTO_UPDATE_HEALTH_URL", f"http://127.0.0.1:{default_port}/health")
+        self._explicit_health_url = (
+            (os.getenv("AUTO_UPDATE_HEALTH_URL") or "").strip()
             if health_check_url is None
-            else health_check_url
-        ).strip()
+            else health_check_url.strip()
+        )
+        self._bound_port: int | None = None
         self.health_check_timeout_seconds = (
             float(os.getenv("AUTO_UPDATE_HEALTH_TIMEOUT_SECONDS", "15"))
             if health_check_timeout_seconds is None
@@ -160,7 +261,7 @@ class ServerAutoUpdater:
         self._task: asyncio.Task[None] | None = None
         self._health_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
-        self._reexec_registered = False
+        self._restart_dispatched = False
 
         self.repo_root: Path | None = None
         self.current_commit: str = ""
@@ -172,6 +273,48 @@ class ServerAutoUpdater:
         self.last_changed_files: list[str] = []
         self.updating: bool = False
         self.restart_pending: bool = False
+
+    def set_bound_port(self, port: int | None) -> None:
+        if port and 1 <= int(port) <= 65535:
+            self._bound_port = int(port)
+
+    def detect_bound_port(self) -> int:
+        if self._bound_port:
+            return self._bound_port
+        argv_port = _parse_port_from_argv()
+        if argv_port:
+            return argv_port
+        for env_name in ("UVICORN_PORT", "PORT"):
+            raw = (os.getenv(env_name) or "").strip()
+            if raw:
+                try:
+                    p = int(raw)
+                    if 1 <= p <= 65535:
+                        return p
+                except ValueError:
+                    pass
+        if any("uvicorn" in str(a).lower() for a in sys.argv):
+            return 8000
+        return 8765
+
+    def resolve_health_check_url(self) -> str:
+        if self._explicit_health_url:
+            return self._explicit_health_url
+        return f"http://127.0.0.1:{self.detect_bound_port()}/health"
+
+    @property
+    def health_check_url(self) -> str:
+        return self.resolve_health_check_url()
+
+    def is_healthy(self) -> tuple[bool, str]:
+        """Return (ok, state) for /health checks."""
+        if not self.enabled:
+            return True, "disabled"
+        if self._task is None:
+            return False, "updater_task_not_started"
+        if self._task.done():
+            return False, "updater_task_exited"
+        return True, "running"
 
     def configure_callbacks(
         self,
@@ -198,6 +341,9 @@ class ServerAutoUpdater:
     def status(self) -> dict[str, Any]:
         return {
             "enabled": self.enabled,
+            "pid": os.getpid(),
+            "bound_port": self.detect_bound_port(),
+            "health_check_url": self.resolve_health_check_url(),
             "interval_seconds": self.interval_seconds,
             "remote": self.remote,
             "branch": self.branch,
@@ -209,6 +355,7 @@ class ServerAutoUpdater:
             "last_update_summary": self.last_update_summary,
             "last_changed_files": list(self.last_changed_files),
             "pending_restart": self._load_pending_restart() is not None,
+            "bad_commits": sorted(self._load_bad_commits()),
             "updating": self.updating,
             "restart_pending": self.restart_pending,
         }
@@ -260,6 +407,32 @@ class ServerAutoUpdater:
         except OSError:
             pass
 
+    def clear_bad_commits(self, commit: str = "") -> list[str]:
+        """Clear all blacklisted commits (or a specific commit/prefix) from bad_commits.json."""
+        existing = sorted(self._load_bad_commits())
+        target = (commit or "").strip().lower()
+        if not target:
+            try:
+                if self.bad_commits_path.exists():
+                    self.bad_commits_path.unlink()
+            except OSError:
+                pass
+            return existing
+        removed = [c for c in existing if c.lower() == target or c.lower().startswith(target)]
+        remaining = [c for c in existing if c not in removed]
+        if remaining:
+            try:
+                _atomic_write_json(self.bad_commits_path, {"commits": remaining})
+            except OSError:
+                pass
+        else:
+            try:
+                if self.bad_commits_path.exists():
+                    self.bad_commits_path.unlink()
+            except OSError:
+                pass
+        return removed
+
     def _save_update_notice(
         self,
         commit_short: str,
@@ -301,7 +474,6 @@ class ServerAutoUpdater:
         dev_id = (device_id or "").strip()
         if not dev_id:
             return None
-        # Never advertise an update while a restart is still pending or unverified
         if self._load_pending_restart() is not None:
             return None
         notice = self._load_update_notice()
@@ -369,6 +541,61 @@ class ServerAutoUpdater:
             except Exception:
                 pass
 
+    def _spawn_detached_restarter(self) -> None:
+        """
+        Spawn a detached helper process that waits for this PID to exit (freeing the
+        listening socket) and then launches uvicorn again. Unlike `atexit`, this runs
+        reliably even when uvicorn re-raises SIGTERM after restoring default handlers.
+        """
+        restart_cmd = _build_restart_command()
+        helper_cmd = [
+            sys.executable,
+            "-c",
+            _DETACHED_RESTARTER_SCRIPT,
+            str(os.getpid()),
+            os.getcwd(),
+            str(self.boot_sentinel_path.resolve()),
+            *restart_cmd,
+        ]
+        popen_kwargs: dict[str, Any] = {
+            "cwd": os.getcwd(),
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": True,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+                | getattr(subprocess, "DETACHED_PROCESS", 0x8)
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
+        subprocess.Popen(helper_cmd, **popen_kwargs)
+
+    def _execute_process_restart_now(self) -> None:
+        if self._restart_dispatched:
+            return
+        self._restart_dispatched = True
+        self._flush_audit()
+
+        under_systemd = bool(os.getenv("INVOCATION_ID"))
+        restart_mode = os.getenv("AUTO_UPDATE_RESTART_MODE", "auto").strip().lower()
+        should_spawn_restarter = (restart_mode == "exec") or (restart_mode == "auto" and not under_systemd)
+
+        if should_spawn_restarter:
+            try:
+                self._spawn_detached_restarter()
+            except Exception as exc:
+                logger.error("Failed to spawn detached restarter: %s", exc)
+                return
+
+        sig = signal.SIGTERM if hasattr(signal, "SIGTERM") else signal.SIGINT
+        try:
+            os.kill(os.getpid(), sig)
+        except Exception as exc:
+            logger.error("Failed to signal process restart: %s", exc)
+
     def _schedule_process_restart(self) -> None:
         self.restart_pending = True
         self._flush_audit()
@@ -376,34 +603,13 @@ class ServerAutoUpdater:
             self._on_trigger_restart()
             return
 
-        under_systemd = bool(os.getenv("INVOCATION_ID"))
-        restart_mode = os.getenv("AUTO_UPDATE_RESTART_MODE", "auto").strip().lower()
-        should_reexec = (restart_mode == "exec") or (restart_mode == "auto" and not under_systemd)
-
-        if should_reexec and not self._reexec_registered:
-            self._reexec_registered = True
-            argv = [sys.executable, *sys.argv]
-            flush_cb = self._on_flush_audit
-
-            def _reexec_on_exit() -> None:
-                # Flush audit writer queue BEFORE os.execv replaces the process image
-                if flush_cb is not None:
-                    try:
-                        flush_cb()
-                    except Exception:
-                        pass
-                try:
-                    os.execv(sys.executable, argv)
-                except OSError:
-                    pass
-
-            atexit.register(_reexec_on_exit)
-
-        sig = signal.SIGTERM if hasattr(signal, "SIGTERM") else signal.SIGINT
+        # Defer by 150ms when running inside an event loop so any triggering HTTP response
+        # (e.g. POST /api/server/update/check) flushes cleanly before this process exits.
         try:
-            os.kill(os.getpid(), sig)
-        except Exception as exc:
-            logger.error("Failed to signal process restart: %s", exc)
+            loop = asyncio.get_running_loop()
+            loop.call_later(0.15, self._execute_process_restart_now)
+        except RuntimeError:
+            self._execute_process_restart_now()
 
     async def _finish_drain_and_restart(
         self,
@@ -423,8 +629,6 @@ class ServerAutoUpdater:
             drained = await self._on_wait_for_drain(self.drain_timeout_seconds)
 
         if not drained:
-            # Persist pending_restart.json (restart_triggered=False) and retry on next cycle.
-            # Do NOT write last_update_notice.json until the restart actually succeeds!
             pending["restart_triggered"] = False
             pending["last_drain_timeout_at"] = int(time.time())
             self._save_pending_restart(pending)
@@ -447,7 +651,6 @@ class ServerAutoUpdater:
                 "version": new_version,
             }
 
-        # Mark restart_triggered=True so the restarted process runs the post-restart health check
         pending["restart_triggered"] = True
         pending["restarted_at"] = int(time.time())
         self._save_pending_restart(pending)
@@ -466,7 +669,7 @@ class ServerAutoUpdater:
 
         self._flush_audit()
         if trigger_restart:
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(0.1)
             self._schedule_process_restart()
 
         return {
@@ -486,17 +689,18 @@ class ServerAutoUpdater:
 
     async def verify_post_restart_health(
         self,
-        health_probe: Callable[[], Awaitable[bool]] | None = None,
+        health_probe: Callable[[], Awaitable[bool | str]] | None = None,
         trigger_rollback_restart: bool = True,
     ) -> dict[str, Any]:
         """
         Called after server startup. If a restart from an auto-update was triggered:
-        - Verifies the new process responds healthy on /health.
-        - On success: publishes `last_update_notice.json`, broadcasts `server_updated`
-          to any already-connected devices, and clears `pending_restart.json`.
-        - On failure: rolls back `git reset --hard <old_commit>`, logs the rollback in
-          both stdout/logger and audit log (flushed), clears `pending_restart.json`,
-          and triggers a recovery restart.
+        - Probes `/health` on the real bound port.
+        - On "healthy": clears `pending_restart.json` & `boot_sentinel.json`, writes
+          `last_update_notice.json`, and broadcasts `server_updated`.
+        - On "unreachable" (nothing listening at probed host:port): logs a WARNING without
+          rolling back or blacklisting the commit.
+        - On "unhealthy" (server responded with 503 / invalid body): runs `git reset --hard <old_commit>`,
+          and ONLY clears `pending_restart.json` and records `bad_commits.json` if the rollback succeeded.
         """
         pending = self._load_pending_restart()
         if pending is None or not pending.get("restart_triggered"):
@@ -509,32 +713,44 @@ class ServerAutoUpdater:
         summary = str(pending.get("summary", ""))
         changed_files = list(pending.get("changed_files", []))
 
-        async def _default_probe() -> bool:
+        async def _default_probe() -> str:
+            url = self.resolve_health_check_url()
             try:
                 async with httpx.AsyncClient(timeout=2.0) as client:
-                    r = await client.get(self.health_check_url)
+                    r = await client.get(url)
                     if r.status_code == 200:
                         data = r.json()
-                        return isinstance(data, dict) and data.get("status") == "ok"
+                        if isinstance(data, dict) and data.get("status") == "ok":
+                            return "healthy"
+                    return "unhealthy"
+            except (httpx.ConnectError, httpx.ConnectTimeout, OSError):
+                return "unreachable"
             except Exception:
-                return False
-            return False
+                return "unhealthy"
 
         probe = health_probe or _default_probe
         deadline = time.monotonic() + self.health_check_timeout_seconds
-        healthy = False
+        verdict = "unreachable"
+        saw_unhealthy = False
         while time.monotonic() < deadline:
             try:
-                if await probe():
-                    healthy = True
+                raw_res = await probe()
+                if isinstance(raw_res, bool):
+                    verdict = "healthy" if raw_res else "unhealthy"
+                else:
+                    verdict = str(raw_res)
+                if verdict == "healthy":
                     break
+                if verdict == "unhealthy":
+                    saw_unhealthy = True
             except Exception:
-                pass
+                saw_unhealthy = True
+                verdict = "unhealthy"
             await asyncio.sleep(0.25)
 
-        if healthy:
-            # Restart succeeded and passed health check: NOW publish the device notice!
+        if verdict == "healthy":
             self._clear_pending_restart()
+            boot_sentinel.clear_boot_sentinel(self.server_dir)
             self._save_update_notice(
                 commit_short=commit_short,
                 version=version,
@@ -554,22 +770,61 @@ class ServerAutoUpdater:
                     pass
             return {"checked": True, "healthy": True, "status": "updated_verified", "commit": commit_short}
 
-        # Health check FAILED -> roll back automatically to old_commit and log it!
+        if not saw_unhealthy and verdict == "unreachable":
+            # Nothing was listening on the probed URL: warn cleanly instead of rolling back a healthy commit!
+            self.last_status = "health_probe_unreachable"
+            self.last_error = (
+                f"Post-restart health probe could not reach {self.resolve_health_check_url()} "
+                "(nothing listening on probed port). Skipping rollback; check bound port or AUTO_UPDATE_HEALTH_URL."
+            )
+            logger.warning("%s", self.last_error)
+            print(f"[CUSTROLL AUTO-UPDATE WARNING] {self.last_error}", flush=True)
+            return {
+                "checked": True,
+                "healthy": False,
+                "rolled_back": False,
+                "status": "health_probe_unreachable",
+                "warning": self.last_error,
+                "commit": commit_short,
+            }
+
+        # Server responded unhealthy -> roll back automatically to old_commit!
         repo = await self._detect_repo_root()
         rolled_back = False
+        rb_err = ""
         if repo is not None and old_commit:
             rc_rb, _, rb_err = await _run_cmd(["git", "reset", "--hard", old_commit], cwd=repo, timeout=30.0)
             rolled_back = rc_rb == 0
             if not rolled_back:
                 logger.error("Automatic rollback to %s failed: %s", old_commit[:12], rb_err)
 
+        if not rolled_back:
+            # Do NOT clear pending_restart.json and do NOT blacklist commit if rollback failed!
+            self.last_status = "rollback_failed"
+            self.last_error = (
+                f"Post-restart health check failed for {commit_short}, and rollback to {old_commit[:12]} FAILED "
+                f"({rb_err or 'git reset failed'}). Keeping pending_restart.json for retry."
+            )
+            logger.error("%s", self.last_error)
+            print(f"[CUSTROLL AUTO-UPDATE] {self.last_error}", flush=True)
+            return {
+                "checked": True,
+                "healthy": False,
+                "rolled_back": False,
+                "status": "rollback_failed",
+                "failed_commit": commit_short,
+                "error": self.last_error,
+            }
+
+        # Rollback succeeded: NOW clear markers and record commit in bad_commits.json
         self._clear_pending_restart()
+        boot_sentinel.clear_boot_sentinel(self.server_dir)
         if new_commit:
             self._record_bad_commit(new_commit)
         self.last_status = "rolled_back_unhealthy"
         self.last_error = (
             f"Post-restart health check failed for {commit_short}; "
-            f"rolled back to {old_commit[:12]} (rolled_back={rolled_back})."
+            f"rolled back to {old_commit[:12]}."
         )
         logger.error("%s", self.last_error)
         print(f"[CUSTROLL AUTO-UPDATE] {self.last_error}", flush=True)
@@ -594,7 +849,7 @@ class ServerAutoUpdater:
         return {
             "checked": True,
             "healthy": False,
-            "rolled_back": rolled_back,
+            "rolled_back": True,
             "status": "rolled_back_unhealthy",
             "failed_commit": commit_short,
             "restored_commit": old_commit[:12],
@@ -692,7 +947,10 @@ class ServerAutoUpdater:
             _, remote_head, _ = await _run_cmd(["git", "rev-parse", remote_ref], cwd=repo, timeout=15.0)
             if remote_head and remote_head in self._load_bad_commits():
                 self.last_status = "skipped_known_bad_commit"
-                self.last_error = f"Skipping remote commit {remote_head[:12]} which previously failed post-restart health check."
+                self.last_error = (
+                    f"Skipping remote commit {remote_head[:12]} which previously failed health/boot checks. "
+                    "Clear via DELETE /api/server/update/bad-commits or remove server/bad_commits.json."
+                )
                 logger.warning("%s", self.last_error)
                 return {
                     "ok": True,
@@ -760,7 +1018,6 @@ class ServerAutoUpdater:
                 self.last_update_summary = subject
                 self.last_changed_files = changed_files
 
-                # Log update with commit hash, subject, and changed files + record same entry in audit log
                 logger.info(
                     "Auto-update pulled: commit=%s subject=%r files=%s",
                     self.current_commit[:12],

@@ -825,7 +825,306 @@ class ServerUnitTests(unittest.TestCase):
                 self.assertTrue(any("main.py" in f for f in r3.get("dirty_files", [])))
                 self.assertIn("VALUE = 999", (clone_dir / "server" / "main.py").read_text(encoding="utf-8"))
 
+                # 5. Unreachable probe (nothing listening) MUST warn only — NEVER roll back or blacklist!
+                git(clone_dir, "checkout", "--", "server/main.py")
+                head_now = git(clone_dir, "rev-parse", "HEAD")
+                unreach_updater = su.ServerAutoUpdater(
+                    server_dir=clone_dir / "server",
+                    health_check_timeout_seconds=0.35,
+                )
+                unreach_updater._save_pending_restart({
+                    "old_commit": prev_commit,
+                    "new_commit": head_now,
+                    "commit_short": head_now[:12],
+                    "version": "4.0.1",
+                    "summary": "Unreachable port test",
+                    "changed_files": ["server/main.py"],
+                    "restart_triggered": True,
+                })
+                async def unreachable_probe() -> str:
+                    return "unreachable"
+                r_unreach = await unreach_updater.verify_post_restart_health(
+                    health_probe=unreachable_probe,
+                    trigger_rollback_restart=False,
+                )
+                self.assertEqual(r_unreach["status"], "health_probe_unreachable")
+                self.assertFalse(r_unreach["rolled_back"])
+                self.assertEqual(git(clone_dir, "rev-parse", "HEAD"), head_now, "Unreachable probe must NOT roll back")
+                self.assertNotIn(head_now, unreach_updater._load_bad_commits(), "Unreachable probe must NOT blacklist commit")
+
+                # 6. Failed git reset rollback MUST keep pending_restart.json and NOT blacklist commit!
+                unreach_updater._save_pending_restart({
+                    "old_commit": "0000000000000000000000000000000000000000",
+                    "new_commit": head_now,
+                    "commit_short": head_now[:12],
+                    "version": "4.0.1",
+                    "summary": "Failed rollback bookkeeping test",
+                    "changed_files": ["server/main.py"],
+                    "restart_triggered": True,
+                })
+                r_rb_fail = await unreach_updater.verify_post_restart_health(
+                    health_probe=unhealthy_probe,
+                    trigger_rollback_restart=False,
+                )
+                self.assertEqual(r_rb_fail["status"], "rollback_failed")
+                self.assertFalse(r_rb_fail["rolled_back"])
+                self.assertTrue(unreach_updater.pending_restart_path.exists(), "Failed rollback must keep pending_restart.json")
+                self.assertNotIn(head_now, unreach_updater._load_bad_commits(), "Failed rollback must NOT blacklist commit")
+
+                # 7. clear_bad_commits removes blacklisted commits cleanly
+                removed = unreach_updater.clear_bad_commits()
+                self.assertGreaterEqual(len(removed), 1)
+                self.assertEqual(len(unreach_updater._load_bad_commits()), 0)
+
         asyncio.run(run_git_scenarios())
+
+    def test_health_checks_503_boot_sentinel_bound_port_and_ip_hard_cap(self):
+        import asyncio
+        import json as _json
+        import subprocess
+        import boot_sentinel as bs
+        import self_updater as su
+
+        # 1. Bound port parsing from argv & runtime override
+        self.assertEqual(su._parse_port_from_argv(["uvicorn", "main:app", "--port", "19123"]), 19123)
+        self.assertEqual(su._parse_port_from_argv(["uvicorn", "main:app", "--port=19456"]), 19456)
+        u = su.ServerAutoUpdater()
+        u.set_bound_port(19888)
+        self.assertEqual(u.detect_bound_port(), 19888)
+        self.assertIn(":19888/health", u.resolve_health_check_url())
+
+        # 2. Hard cap on _failed_attempts even within a single 60-second burst
+        old_cap = auth.MAX_TRACKED_IPS
+        auth._failed_attempts.clear()
+        try:
+            auth.MAX_TRACKED_IPS = 120
+            for i in range(250):
+                auth.record_failed_attempt(f"198.51.100.{i}")
+            self.assertLessEqual(len(auth._failed_attempts), 120)
+        finally:
+            auth.MAX_TRACKED_IPS = old_cap
+            auth._failed_attempts.clear()
+
+        # 3. /health returns 503 naming the failing check when a subsystem fails
+        old_enabled = main.server_updater.enabled
+        old_task = main.server_updater._task
+        try:
+            main.server_updater.enabled = True
+            main.server_updater._task = None
+            resp_503 = asyncio.run(main.health())
+            self.assertEqual(resp_503.status_code, 503)
+            body = _json.loads(resp_503.body.decode("utf-8"))
+            self.assertEqual(body["status"], "unhealthy")
+            self.assertIn("updater_task", body["failed_checks"])
+        finally:
+            main.server_updater.enabled = old_enabled
+            main.server_updater._task = old_task
+
+        # 4. Boot sentinel rolls back a commit that crashed before reaching lifespan / first healthy /health
+        def git(cwd: Path, *args: str) -> str:
+            return subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True, text=True).stdout.strip()
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            git(repo, "init", "-b", "main")
+            git(repo, "config", "user.email", "test@example.com")
+            git(repo, "config", "user.name", "Test")
+            sdir = repo / "server"
+            sdir.mkdir()
+            (sdir / "app.py").write_text("OK = 1\n", encoding="utf-8")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-m", "good")
+            good_sha = git(repo, "rev-parse", "HEAD")
+
+            (sdir / "app.py").write_text("raise RuntimeError('boot crash')\n", encoding="utf-8")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-m", "boot-crash")
+            bad_sha = git(repo, "rev-parse", "HEAD")
+
+            (sdir / "pending_restart.json").write_text(
+                _json.dumps({"old_commit": good_sha, "new_commit": bad_sha, "restart_triggered": True}),
+                encoding="utf-8",
+            )
+            # Boot 1: writes boot_sentinel.json, then crashes before reaching /health
+            b1 = bs.check_and_mark_boot(sdir)
+            self.assertFalse(b1["rolled_back"])
+            self.assertTrue((sdir / "boot_sentinel.json").exists())
+
+            # Boot 2: sentinel is still there -> rolls back automatically to good_sha!
+            b2 = bs.check_and_mark_boot(sdir)
+            self.assertTrue(b2["rolled_back"])
+            self.assertEqual(b2["status"], "rolled_back_boot_crash")
+            self.assertEqual(git(repo, "rev-parse", "HEAD"), good_sha)
+            self.assertIn("OK = 1", (sdir / "app.py").read_text(encoding="utf-8"))
+            self.assertFalse((sdir / "pending_restart.json").exists())
+            self.assertIn(bad_sha, _json.loads((sdir / "bad_commits.json").read_text(encoding="utf-8"))["commits"])
+            self.assertTrue(bs.clear_boot_sentinel(sdir))
+            self.assertFalse((sdir / "boot_sentinel.json").exists())
+
+    def test_standalone_real_server_restart_without_supervisor(self):
+        """
+        Real end-to-end proof (no systemd/supervisor):
+        Runs uvicorn in an isolated git clone on a non-default port, pushes a new commit
+        to a local bare remote, triggers POST /api/server/update/check, and verifies the
+        server actually exits and comes back up with a NEW PID on the NEW commit and passes /health.
+        """
+        import os
+        import shutil
+        import socket
+        import subprocess
+        import sys
+        import time
+        import httpx
+
+        def git(cwd: Path, *args: str) -> str:
+            return subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True, text=True).stdout.strip()
+
+        def find_free_port() -> int:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                return int(s.getsockname()[1])
+
+        def kill_pid(pid: int) -> None:
+            if pid <= 0:
+                return
+            try:
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=5)
+                else:
+                    import signal as _sig
+                    os.kill(pid, _sig.SIGTERM)
+            except Exception:
+                pass
+
+        src_server = Path(__file__).resolve().parent
+        port = find_free_port()
+        restarted_pid = 0
+        proc = None
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            remote_dir = td_path / "remote.git"
+            seed_dir = td_path / "seed"
+            clone_dir = td_path / "clone"
+
+            git(td_path, "init", "--bare", str(remote_dir))
+            git(td_path, "init", "-b", "main", str(seed_dir))
+            git(seed_dir, "config", "user.email", "test@example.com")
+            git(seed_dir, "config", "user.name", "Test")
+            seed_srv = seed_dir / "server"
+            seed_srv.mkdir()
+            for item in src_server.iterdir():
+                if item.name in ("__pycache__", "codes.json", "two_factor.json", "audit.jsonl",
+                                 "last_update_notice.json", "pending_restart.json", "bad_commits.json",
+                                 "boot_sentinel.json", ".env", "venv"):
+                    continue
+                if item.name.startswith("audit.jsonl."):
+                    continue
+                dst = seed_srv / item.name
+                if item.is_dir():
+                    shutil.copytree(item, dst, ignore=shutil.ignore_patterns("__pycache__"))
+                else:
+                    shutil.copy2(item, dst)
+            git(seed_dir, "add", "-A")
+            git(seed_dir, "commit", "-m", "initial live server")
+            git(seed_dir, "remote", "add", "origin", str(remote_dir))
+            git(seed_dir, "push", "-u", "origin", "main")
+
+            git(td_path, "clone", "-b", "main", str(remote_dir), str(clone_dir))
+            git(clone_dir, "config", "user.email", "test@example.com")
+            git(clone_dir, "config", "user.name", "Test")
+            clone_srv = clone_dir / "server"
+
+            env = os.environ.copy()
+            env.pop("INVOCATION_ID", None)
+            env.pop("AUTO_UPDATE_HEALTH_URL", None)
+            env["PORT"] = "9999"  # Deliberately wrong PORT env var to prove bound-port detection works!
+            env["CUSTROLL_PAIRING_SECRET"] = "cpair_standalone_restart_test"
+            env["AUTO_UPDATE_ENABLED"] = "1"
+            env["AUTO_UPDATE_INTERVAL_SECONDS"] = "300"
+            env["AUTO_UPDATE_INSTALL_DEPS"] = "0"
+            env["AUTO_UPDATE_HEALTH_TIMEOUT_SECONDS"] = "15"
+            env["TWO_FACTOR_GEOIP_ENABLED"] = "0"
+
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", str(port)],
+                cwd=str(clone_srv),
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                base = f"http://127.0.0.1:{port}"
+                # Wait for initial server boot on non-default port
+                initial_health = None
+                for _ in range(60):
+                    try:
+                        r = httpx.get(f"{base}/health", timeout=1.5)
+                        if r.status_code == 200:
+                            initial_health = r.json()
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(0.25)
+                self.assertIsNotNone(initial_health, "Initial standalone uvicorn server did not become healthy")
+                assert initial_health is not None
+                pid_before = int(initial_health["auto_update"]["pid"])
+                self.assertEqual(initial_health["auto_update"]["bound_port"], port)
+
+                # Push a new commit updating APP_VERSION to 4.0.99
+                m_file = seed_srv / "main.py"
+                m_file.write_text(
+                    m_file.read_text(encoding="utf-8").replace('APP_VERSION = "4.0.0"', 'APP_VERSION = "4.0.99"', 1),
+                    encoding="utf-8",
+                )
+                git(seed_dir, "add", "-A")
+                git(seed_dir, "commit", "-m", "Bump to 4.0.99 for live standalone restart test")
+                git(seed_dir, "push", "origin", "main")
+                target_sha = git(seed_dir, "rev-parse", "HEAD")[:12]
+
+                # Trigger live update + restart
+                r_upd = httpx.post(f"{base}/api/server/update/check", timeout=20.0)
+                self.assertEqual(r_upd.status_code, 200, r_upd.text)
+                self.assertTrue(r_upd.json().get("updated"), r_upd.text)
+
+                # Wait for the NEW standalone process to come back on the SAME port with the NEW commit!
+                restarted_health = None
+                for _ in range(80):
+                    try:
+                        r = httpx.get(f"{base}/health", timeout=1.5)
+                        if r.status_code == 200:
+                            j = r.json()
+                            if j.get("version") == "4.0.99" and int(j["auto_update"]["pid"]) != pid_before:
+                                restarted_health = j
+                                restarted_pid = int(j["auto_update"]["pid"])
+                                break
+                    except Exception:
+                        pass
+                    time.sleep(0.25)
+
+                self.assertIsNotNone(restarted_health, "Standalone server did NOT come back up on the new commit!")
+                assert restarted_health is not None
+                self.assertEqual(restarted_health["status"], "ok")
+                self.assertEqual(restarted_health["version"], "4.0.99")
+                self.assertNotEqual(restarted_pid, pid_before)
+
+                # Wait briefly for post-restart health verifier to clear pending_restart.json & publish last_update_notice.json
+                for _ in range(40):
+                    if not (clone_srv / "pending_restart.json").exists() and (clone_srv / "last_update_notice.json").exists():
+                        break
+                    time.sleep(0.25)
+
+                self.assertFalse((clone_srv / "pending_restart.json").exists(), "pending_restart.json must be cleared after verified restart")
+                self.assertFalse((clone_srv / "boot_sentinel.json").exists(), "boot_sentinel.json must be cleared after healthy /health")
+                self.assertTrue((clone_srv / "last_update_notice.json").exists(), "last_update_notice.json must be written after verified restart")
+                notice = httpx.get(f"{base}/api/server/update/status", timeout=5.0).json()
+                self.assertEqual(notice["current_commit"], target_sha)
+            finally:
+                if proc is not None and proc.poll() is None:
+                    kill_pid(proc.pid)
+                if restarted_pid:
+                    kill_pid(restarted_pid)
+                time.sleep(0.4)
 
 
 if __name__ == "__main__":

@@ -19,6 +19,12 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+# Boot sentinel runs BEFORE third-party / app module imports so a commit that crashes
+# during startup before reaching lifespan is automatically rolled back on the next start.
+import boot_sentinel
+
+_BOOT_SENTINEL_RESULT = boot_sentinel.check_and_mark_boot(Path(__file__).resolve().parent)
+
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -411,7 +417,10 @@ async def mcp_auth_middleware(request: Request, call_next):
 
 @app.middleware("http")
 async def two_factor_grant_header_middleware(request: Request, call_next):
-    """Attach live remaining-time headers on every response when the client holds a timed 2FA grant."""
+    """Capture the real bound server port and attach timed 2FA remaining-time headers."""
+    srv = request.scope.get("server")
+    if isinstance(srv, (tuple, list)) and len(srv) >= 2 and isinstance(srv[1], int):
+        server_updater.set_bound_port(srv[1])
     request.state.two_factor_grant = None
     tok = current_two_factor_grant.set(None)
     try:
@@ -835,19 +844,52 @@ async def api_get_audit_log(
     return {"ok": True, "count": len(entries), "entries": entries}
 
 
+async def _evaluate_health_checks() -> tuple[bool, dict[str, dict[str, Any]]]:
+    codes_ok, codes_msg = code_store.check_storage_health()
+    audit_ok = audit_log.is_alive()
+    updater_ok, updater_msg = server_updater.is_healthy()
+    hub_ok = await hub.ping_health(timeout=1.0)
+    mcp_ok = any(getattr(r, "path", "") == "/mcp" for r in app.routes)
+
+    checks: dict[str, dict[str, Any]] = {
+        "codes_store": {"ok": codes_ok, "detail": codes_msg},
+        "audit_writer": {"ok": audit_ok, "detail": "alive" if audit_ok else "writer thread not alive"},
+        "updater_task": {"ok": updater_ok, "detail": updater_msg},
+        "device_hub": {"ok": hub_ok, "detail": "responsive" if hub_ok else "hub lock unresponsive"},
+        "mcp_mount": {"ok": mcp_ok, "detail": "mounted" if mcp_ok else "/mcp mount missing"},
+    }
+    all_ok = all(c["ok"] for c in checks.values())
+    return all_ok, checks
+
+
 @app.get("/health")
 async def health():
-    return {
-        "status": "ok",
-        "version": APP_VERSION,
-        "connected_devices": hub.total_connected(),
-        "isolation": "per-8-char-code",
-        "mcp_endpoint": "/mcp/",
-        "rest_endpoint": "/api",
-        "web_ui": "/control",
-        "landing_page": "/",
-        "auto_update": server_updater.status(),
-    }
+    all_ok, checks = await _evaluate_health_checks()
+    if all_ok:
+        boot_sentinel.clear_boot_sentinel(Path(__file__).resolve().parent)
+        return {
+            "status": "ok",
+            "version": APP_VERSION,
+            "connected_devices": hub.total_connected(),
+            "isolation": "per-8-char-code",
+            "mcp_endpoint": "/mcp/",
+            "rest_endpoint": "/api",
+            "web_ui": "/control",
+            "landing_page": "/",
+            "checks": checks,
+            "auto_update": server_updater.status(),
+        }
+    failed = [name for name, c in checks.items() if not c["ok"]]
+    return JSONResponse(
+        status_code=503,
+        content={
+            "status": "unhealthy",
+            "version": APP_VERSION,
+            "failed_checks": failed,
+            "checks": checks,
+            "auto_update": server_updater.status(),
+        },
+    )
 
 
 @app.get("/api/server/update/status")
@@ -863,6 +905,19 @@ async def api_server_update_check(request: Request):
     if peer not in ("127.0.0.1", "::1", "localhost"):
         raise HTTPException(status_code=403, detail="Manual server update checks are only permitted from localhost.")
     return await server_updater.check_and_update(trigger_restart=True)
+
+
+@app.delete("/api/server/update/bad-commits")
+async def api_server_clear_bad_commits(
+    request: Request,
+    commit: str = Query(default=""),
+):
+    """Clear blacklisted commits from bad_commits.json (restricted to local loopback requests)."""
+    peer = request.client.host if request.client else ""
+    if peer not in ("127.0.0.1", "::1", "localhost"):
+        raise HTTPException(status_code=403, detail="Clearing bad commits is only permitted from localhost.")
+    cleared = server_updater.clear_bad_commits(commit=commit)
+    return {"ok": True, "cleared": cleared, "remaining": sorted(server_updater._load_bad_commits())}
 
 
 def _read_version_name(filename: str, fallback: str) -> str:

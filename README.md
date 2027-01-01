@@ -14,7 +14,9 @@ Custroll runs in three parts:
 2. **Android Client** — Connects over WebSocket using Android's Accessibility Service (plus optional Notification Listener) to read merged multi-window UI trees, perform semantic clicks, typing, and complex touch gestures, answer incoming agent calls, and approve 2FA login prompts.
 3. **Windows Client** — Connects over WebSocket using a native NVDA-inspired hybrid UI Automation v3 (UIA3) and MSAA (`IAccessible`) engine, runs quietly in the system tray, receives incoming agent calls, and approves 2FA login prompts.
 
-No private third-party server is hardcoded anywhere in Custroll. You host your own server, enter its URL in the app, And your server relays the Two-way connections.
+No private third-party server is hardcoded anywhere in Custroll. You host your own server, enter its URL in the app, and your server relays all two-way connections.
+
+> **Upgrading from v3.x?** See [MIGRATION.md](MIGRATION.md) for the quick 3-step guide (set `CUSTROLL_PAIRING_SECRET`, enter it in Settings, done). Legacy 8-character codes continue working for REST during the transition.
 
 ---
 
@@ -107,17 +109,23 @@ No private third-party server is hardcoded anywhere in Custroll. You host your o
     ```env
     AUTO_UPDATE_ENABLED=0
     ```
-  - When enabled, the updater refuses to run on a dirty tracked working tree (reporting which files are modified), validates Python syntax with `py_compile`, waits for in-flight commands to drain (retrying on the next cycle if drain times out), verifies `/health` after restart (automatically rolling back to the previous commit if the new commit fails health checks), logs commit hash, subject, and changed files (also written and flushed to the audit log), and notifies Android and Windows devices once the restart is verified.
-  - Live auto-update status is exposed in `GET /health` and `GET /api/server/update/status`, and local administrators can trigger an immediate check via `POST http://127.0.0.1:8765/api/server/update/check`.
+  - When enabled, the updater refuses to run on a dirty tracked working tree (reporting which files are modified), validates Python syntax with `py_compile`, waits for in-flight commands to drain (retrying on the next cycle if drain times out), restarts reliably both under `systemd` and standalone, verifies `/health` on the server's actual bound port after restart (automatically rolling back to the previous commit if `/health` fails or if a new commit crashes before startup), logs commit hash, subject, and changed files (also written and flushed to the audit log), and notifies Android and Windows devices once the restart is verified.
+  - **Updater state files & recovery**:
+    - `server/pending_restart.json` — tracks an update that has been pulled and is awaiting command drain or post-restart `/health` verification (cleared automatically once healthy or after a successful rollback).
+    - `server/boot_sentinel.json` — written before app startup and cleared on the first healthy `/health` response so a commit that crashes before reaching `lifespan` rolls back automatically on the next boot.
+    - `server/bad_commits.json` — lists commits that were rolled back after failing boot or `/health` checks so the updater does not loop on the same broken commit. If a transient failure blacklisted a good commit, clear it from localhost with `curl -X DELETE http://127.0.0.1:8765/api/server/update/bad-commits` (optionally `?commit=<sha_prefix>`) or delete `server/bad_commits.json`.
+  - Live auto-update status (including `pending_restart`, `bad_commits`, `bound_port`, and `health_check_url`) is exposed in `GET /health` and `GET /api/server/update/status`, and local administrators can trigger an immediate check via `POST http://127.0.0.1:8765/api/server/update/check`.
 
 ---
 
 ## Download Pre-Built Apps
 
-Download the latest installers from [GitHub Releases](https://github.com/sheko404/custroll/releases/latest)
+Download the latest installers from [GitHub Releases](https://github.com/sheko404/custroll/releases/latest):
 
 - **Android 11+ (`.apk`)**: [Download custroll.apk](https://github.com/sheko404/custroll/releases/latest/download/custroll.apk)
 - **Windows 10/11 (`.exe`, requires [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0))**: [Download Custroll.exe](https://github.com/sheko404/custroll/releases/latest/download/Custroll.exe)
+
+> **Android signing note:** Current releases are signed with an Android debug certificate (`CN=Android Debug`, SHA-256 `A1:3F:B8:07:52:04:C1:FE:19:C7:F7:51:BF:EB:29:A7:3E:AA:5C:D2:89:2C:CA:47:D0:71:73:7D:E9:8A:0A:8C`) stored in GitHub Actions release secrets and verified by `apksigner` on every release build. This is fine for sideloading and preserves seamless in-place updates over existing v4.0.0 installs, but Google Play would reject a debug certificate, and replacing it with a non-debug certificate later will require every existing Android user to uninstall and reinstall once.
 
 ---
 

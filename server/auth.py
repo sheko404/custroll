@@ -39,6 +39,8 @@ _failed_attempts: dict[str, list[float]] = {}
 _code_failures: dict[str, list[float]] = {}
 _code_lockouts: dict[str, float] = {}
 MAX_FAILS_PER_MIN = 25
+MAX_TRACKED_IPS = max(100, int(os.getenv("CUSTROLL_MAX_TRACKED_IPS", "5000")))
+MAX_TRACKED_CODES = max(100, int(os.getenv("CUSTROLL_MAX_TRACKED_CODES", "5000")))
 MAX_CODE_FAILS_LOCKOUT = max(3, int(os.getenv("CUSTROLL_CODE_LOCKOUT_FAILS", "10")))
 CODE_LOCKOUT_SECONDS = max(10, int(os.getenv("CUSTROLL_CODE_LOCKOUT_SECONDS", "300")))
 
@@ -423,8 +425,37 @@ class CodeStore:
     def list_codes(self) -> dict[str, dict[str, Any]]:
         return dict(self._codes)
 
+    def check_storage_health(self) -> tuple[bool, str]:
+        """Verify codes.json exists, is readable valid JSON, and is writable."""
+        try:
+            if not self.path.exists():
+                return False, f"{self.path.name} does not exist"
+            with open(self.path, "r+", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if not isinstance(data, dict):
+                return False, f"{self.path.name} does not contain a JSON object"
+            return True, "ok"
+        except Exception as exc:
+            return False, str(exc)
+
     def default_code(self) -> str:
         return next(iter(self._codes.keys()))
+
+
+def _enforce_ip_map_cap(now: float) -> None:
+    """Prune expired entries and enforce a hard cap on `_failed_attempts` size."""
+    if len(_failed_attempts) <= MAX_TRACKED_IPS:
+        return
+    for ip_k in [k for k, v in _failed_attempts.items() if not v or (now - v[-1]) >= 60.0]:
+        _failed_attempts.pop(ip_k, None)
+    if len(_failed_attempts) > MAX_TRACKED_IPS:
+        overflow = len(_failed_attempts) - MAX_TRACKED_IPS
+        oldest = sorted(
+            _failed_attempts.items(),
+            key=lambda kv: kv[1][-1] if kv[1] else 0.0,
+        )[:overflow]
+        for ip_k, _ in oldest:
+            _failed_attempts.pop(ip_k, None)
 
 
 def check_rate_limit(client_ip: str) -> bool:
@@ -434,9 +465,7 @@ def check_rate_limit(client_ip: str) -> bool:
         _failed_attempts[client_ip] = recent
     else:
         _failed_attempts.pop(client_ip, None)
-    if len(_failed_attempts) > 5000:
-        for ip_k in [k for k, v in _failed_attempts.items() if not v or (now - v[-1]) >= 60.0]:
-            _failed_attempts.pop(ip_k, None)
+    _enforce_ip_map_cap(now)
     return len(recent) < MAX_FAILS_PER_MIN
 
 
@@ -445,6 +474,24 @@ def record_failed_attempt(client_ip: str) -> None:
     recent = [t for t in _failed_attempts.get(client_ip, []) if now - t < 60.0]
     recent.append(now)
     _failed_attempts[client_ip] = recent
+    _enforce_ip_map_cap(now)
+
+
+def _enforce_code_map_caps(now: float) -> None:
+    if len(_code_failures) > MAX_TRACKED_CODES:
+        for ck in [k for k, v in _code_failures.items() if not v or (now - v[-1]) >= 300.0]:
+            _code_failures.pop(ck, None)
+        if len(_code_failures) > MAX_TRACKED_CODES:
+            overflow = len(_code_failures) - MAX_TRACKED_CODES
+            for ck, _ in sorted(_code_failures.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)[:overflow]:
+                _code_failures.pop(ck, None)
+    if len(_code_lockouts) > MAX_TRACKED_CODES:
+        for ck in [k for k, until in _code_lockouts.items() if until <= now]:
+            _code_lockouts.pop(ck, None)
+        if len(_code_lockouts) > MAX_TRACKED_CODES:
+            overflow = len(_code_lockouts) - MAX_TRACKED_CODES
+            for ck, _ in sorted(_code_lockouts.items(), key=lambda kv: kv[1])[:overflow]:
+                _code_lockouts.pop(ck, None)
 
 
 def _lockout_key(raw_key: str) -> str:
@@ -484,7 +531,9 @@ def record_code_failure(
     if len(window) >= limit:
         _code_lockouts[key] = now + duration
         _code_failures.pop(key, None)
+        _enforce_code_map_caps(now)
         return float(duration)
+    _enforce_code_map_caps(now)
     return 0.0
 
 

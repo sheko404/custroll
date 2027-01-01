@@ -106,6 +106,10 @@ class AuditLog:
             finally:
                 self._queue.task_done()
 
+    def is_alive(self) -> bool:
+        """Return True if the background audit writer thread is alive."""
+        return bool(self._worker and self._worker.is_alive())
+
     def flush(self, timeout: float = 5.0) -> None:
         """Wait until all enqueued audit entries have been written to disk."""
         deadline = time.monotonic() + max(0.1, float(timeout))
