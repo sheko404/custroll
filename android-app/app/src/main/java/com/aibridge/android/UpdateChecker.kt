@@ -20,7 +20,7 @@ data class UpdateInfo(
 
 object UpdateChecker {
     private const val CHANNEL_ID = "custroll_updates_high_channel"
-    private const val NOTIF_ID = 2002
+    private const val NOTIF_ID = 2003
     private const val USER_AGENT = "Custroll-Android-Updater"
     const val EXTRA_TRIGGER_UPDATE = "extra_trigger_update"
 

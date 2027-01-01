@@ -24,15 +24,60 @@ android {
         buildConfig = true
     }
 
+    val releaseKeystoreFile = (project.findProperty("custrollKeystoreFile") as String?
+        ?: System.getenv("KEYSTORE_FILE")
+        ?: "").trim()
+    val releaseKeystorePassword = (project.findProperty("custrollKeystorePassword") as String?
+        ?: System.getenv("KEYSTORE_PASSWORD")
+        ?: "").trim()
+    val releaseKeyAlias = (project.findProperty("custrollKeyAlias") as String?
+        ?: System.getenv("KEY_ALIAS")
+        ?: "").trim()
+    val releaseKeyPassword = (project.findProperty("custrollKeyPassword") as String?
+        ?: System.getenv("KEY_PASSWORD")
+        ?: "").trim()
+
+    val hasReleaseSigning = releaseKeystoreFile.isNotEmpty() &&
+        file(releaseKeystoreFile).isFile &&
+        releaseKeystorePassword.isNotEmpty() &&
+        releaseKeyAlias.isNotEmpty() &&
+        releaseKeyPassword.isNotEmpty()
+
+    signingConfigs {
+        create("release") {
+            if (hasReleaseSigning) {
+                storeFile = file(releaseKeystoreFile)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            // Sign with the same keystore used by prior releases so in-place updates never conflict
-            signingConfig = signingConfigs.getByName("debug")
+            // Never fall back to the debug keystore for release builds.
+            signingConfig = signingConfigs.getByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
+            )
+        }
+    }
+
+    gradle.taskGraph.whenReady {
+        val buildingRelease = allTasks.any { t ->
+            val n = t.name
+            n.contains("Release") && (n.startsWith("assemble") || n.startsWith("bundle") || n.startsWith("package"))
+        }
+        if (buildingRelease && !hasReleaseSigning) {
+            throw GradleException(
+                "Release signing configuration is missing or invalid. " +
+                    "Set KEYSTORE_FILE (existing keystore path), KEYSTORE_PASSWORD, KEY_ALIAS, and KEY_PASSWORD " +
+                    "(or GitHub Actions secrets KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD). " +
+                    "Falling back to the debug keystore for release builds is disabled."
             )
         }
     }

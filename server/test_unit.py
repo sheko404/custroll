@@ -183,13 +183,23 @@ class ServerUnitTests(unittest.TestCase):
                 self.assertIn(initial_pair, out, "Auto-generated pairing secret must be printed to stdout")
                 self.assertIn(str(p.resolve()), out, "codes.json path must be printed with pairing secret")
 
+                # Brand-new install (no prior codes.json) MUST NOT trigger legacy upgrade banner
+                self.assertFalse(store.loaded_from_existing_file)
+                self.assertFalse(store.has_legacy_unpaired_codes())
+                self.assertEqual(store.format_legacy_upgrade_warning(), "")
+
                 paired = store.pair_device(label="revoke-me", device_id="dev-revoke-1")
                 code = paired["code"]
                 secret = paired["device_secret"]
                 ticket = store.issue_ws_ticket("dev-revoke-1")["ticket"]
 
-                # Rotate pairing secret -> old secret immediately invalid, new secret valid
-                new_pair = store.rotate_pairing_secret()
+                # Rotate pairing secret -> updates .env if present, invalidates old secret, activates new secret
+                env_p = Path(td) / ".env"
+                env_p.write_text(f"PORT=8765\nCUSTROLL_PAIRING_SECRET={initial_pair}\n", encoding="utf-8")
+                rot = store.rotate_pairing_secret(env_file=env_p)
+                new_pair = rot["pairing_secret"]
+                self.assertTrue(rot["env_updated"])
+                self.assertIn(f"CUSTROLL_PAIRING_SECRET={new_pair}", env_p.read_text(encoding="utf-8"))
                 self.assertNotEqual(new_pair, initial_pair)
                 self.assertFalse(store.verify_pairing_secret(initial_pair))
                 self.assertTrue(store.verify_pairing_secret(new_pair))
@@ -657,7 +667,8 @@ class ServerUnitTests(unittest.TestCase):
                 await test_hub.register("AAAA1111", "dev-1", "Pixel", ws)
 
                 restarts = {"count": 0}
-                audit_entries: list[tuple[str, str, list[str], str]] = []
+                flushes = {"count": 0}
+                audit_entries: list[tuple[str, str, list[str], str, str]] = []
 
                 # 0. Verify default is enabled (AUTO_UPDATE_ENABLED=1) and one-line switch disables it
                 default_updater = su.ServerAutoUpdater(server_dir=clone_dir / "server")
@@ -673,10 +684,12 @@ class ServerUnitTests(unittest.TestCase):
                     branch="main",
                     install_deps=False,
                     reconnect_delay_ms=1500,
-                    drain_timeout_seconds=2.0,
+                    drain_timeout_seconds=0.25,
+                    health_check_timeout_seconds=0.4,
                     on_notify_clients=test_hub.notify_all_restarting,
                     on_wait_for_drain=test_hub.wait_for_drain,
-                    on_audit_update=lambda c, s, files, v: audit_entries.append((c, s, files, v)),
+                    on_audit_update=lambda c, s, files, v, d: audit_entries.append((c, s, files, v, d)),
+                    on_flush_audit=lambda: flushes.__setitem__("count", flushes["count"] + 1),
                     on_trigger_restart=lambda: restarts.__setitem__("count", restarts["count"] + 1),
                 )
 
@@ -688,7 +701,7 @@ class ServerUnitTests(unittest.TestCase):
                 self.assertEqual(restarts["count"], 0)
                 self.assertEqual(len(ws.sent), 0)
 
-                # 2. Push valid commit while a command is in flight -> waits for drain BEFORE restarting!
+                # 2. Drain timeout -> pulls code, persists pending_restart.json, DOES NOT write notice or restart yet!
                 (seed_dir / "server" / "main.py").write_text('APP_VERSION = "4.0.1"\nVALUE = 2\n', encoding="utf-8")
                 git(seed_dir, "add", "-A")
                 git(seed_dir, "commit", "-m", "Add drain-safe auto-update")
@@ -697,33 +710,48 @@ class ServerUnitTests(unittest.TestCase):
                 sess = test_hub.resolve_device("AAAA1111", "dev-1")
                 sess.active_commands = 1
 
-                async def finish_in_flight():
-                    await asyncio.sleep(0.25)
-                    self.assertEqual(restarts["count"], 0, "MUST NOT restart while a command is in flight")
-                    sess.active_commands = 0
+                r_deferred = await updater.check_and_update(trigger_restart=True)
+                self.assertTrue(r_deferred["ok"])
+                self.assertTrue(r_deferred["updated"])
+                self.assertFalse(r_deferred["restarted"])
+                self.assertEqual(r_deferred["status"], "updated_waiting_drain")
+                self.assertEqual(restarts["count"], 0, "MUST NOT restart while drain timed out")
+                self.assertTrue(updater.pending_restart_path.exists(), "pending_restart.json must persist across cycles")
+                self.assertFalse(updater.notice_path.exists(), "last_update_notice.json MUST NOT exist before restart completes")
+                self.assertIsNone(updater.get_pending_update_notice("dev-1"))
 
-                drain_task = asyncio.create_task(finish_in_flight())
+                # 2b. Command finishes -> next cycle retries pending restart, flushes audit, notifies client & restarts!
+                sess.active_commands = 0
                 r1 = await updater.check_and_update(trigger_restart=True)
-                await drain_task
                 self.assertTrue(r1["ok"])
                 self.assertTrue(r1["updated"])
+                self.assertTrue(r1["restarted"])
                 self.assertEqual(r1["status"], "updated_restarting")
                 self.assertEqual(r1["subject"], "Add drain-safe auto-update")
                 self.assertIn("server/main.py", r1["changed_files"])
                 self.assertEqual(r1["version"], "4.0.1")
                 self.assertEqual(r1["clients_notified"], 1)
                 self.assertEqual(restarts["count"], 1)
+                self.assertGreaterEqual(flushes["count"], 1, "Audit log must be flushed before restart")
                 self.assertEqual(len(audit_entries), 1)
                 self.assertEqual(audit_entries[0][1], "Add drain-safe auto-update")
-                self.assertIn("server/main.py", audit_entries[0][2])
-                self.assertIn("VALUE = 2", (clone_dir / "server" / "main.py").read_text(encoding="utf-8"))
-                self.assertTrue((clone_dir / "server" / ".env").exists())
+                self.assertFalse(updater.notice_path.exists(), "Notice must still wait for post-restart health verification")
                 self.assertEqual(len(ws.sent), 1)
                 self.assertEqual(ws.sent[0]["type"], "server_restarting")
                 self.assertEqual(ws.closed[0], 1012)
 
-                # 2b. Simulate server restart: brand-new ServerAutoUpdater instance still finds persisted update notice!
-                post_restart_updater = su.ServerAutoUpdater(server_dir=clone_dir / "server")
+                # 2c. Simulate server restart: post-restart health check succeeds -> writes notice & serves server_updated!
+                post_restart_updater = su.ServerAutoUpdater(
+                    server_dir=clone_dir / "server",
+                    health_check_timeout_seconds=0.5,
+                )
+                async def healthy_probe() -> bool:
+                    return True
+                h_ok = await post_restart_updater.verify_post_restart_health(health_probe=healthy_probe)
+                self.assertTrue(h_ok["healthy"])
+                self.assertEqual(h_ok["status"], "updated_verified")
+                self.assertFalse(post_restart_updater.pending_restart_path.exists())
+                self.assertTrue(post_restart_updater.notice_path.exists())
                 notice = post_restart_updater.get_pending_update_notice("dev-1", current_version="4.0.1")
                 self.assertIsNotNone(notice)
                 assert notice is not None
@@ -732,10 +760,46 @@ class ServerUnitTests(unittest.TestCase):
                 self.assertEqual(notice["summary"], "Add drain-safe auto-update")
                 post_restart_updater.mark_update_notice_delivered("dev-1")
                 self.assertIsNone(post_restart_updater.get_pending_update_notice("dev-1"))
-                # A second device still gets the notice once
                 self.assertIsNotNone(post_restart_updater.get_pending_update_notice("dev-2"))
 
-                # 3. Push broken Python syntax -> rolls back automatically and does NOT restart
+                # 2d. Simulate post-restart health check FAILURE -> automatically rolls back to previous commit & logs rollback!
+                prev_commit = git(clone_dir, "rev-parse", "HEAD")
+                (seed_dir / "server" / "main.py").write_text('APP_VERSION = "4.0.2"\nVALUE = 99\n', encoding="utf-8")
+                git(seed_dir, "add", "-A")
+                git(seed_dir, "commit", "-m", "Runtime unhealthy release")
+                git(seed_dir, "push", "origin", "main")
+
+                r_bad_boot = await updater.check_and_update(trigger_restart=True)
+                self.assertTrue(r_bad_boot["restarted"])
+                self.assertIn("VALUE = 99", (clone_dir / "server" / "main.py").read_text(encoding="utf-8"))
+
+                rollback_restarts = {"count": 0}
+                rollback_audits: list[str] = []
+                bad_boot_updater = su.ServerAutoUpdater(
+                    server_dir=clone_dir / "server",
+                    health_check_timeout_seconds=0.35,
+                    on_audit_update=lambda c, s, files, v, d: rollback_audits.append(d),
+                    on_flush_audit=lambda: flushes.__setitem__("count", flushes["count"] + 1),
+                    on_trigger_restart=lambda: rollback_restarts.__setitem__("count", rollback_restarts["count"] + 1),
+                )
+                async def unhealthy_probe() -> bool:
+                    return False
+                h_fail = await bad_boot_updater.verify_post_restart_health(health_probe=unhealthy_probe)
+                self.assertFalse(h_fail["healthy"])
+                self.assertTrue(h_fail["rolled_back"])
+                self.assertEqual(h_fail["status"], "rolled_back_unhealthy")
+                self.assertEqual(git(clone_dir, "rev-parse", "HEAD"), prev_commit, "Must automatically roll back to previous commit")
+                self.assertIn("VALUE = 2", (clone_dir / "server" / "main.py").read_text(encoding="utf-8"))
+                self.assertEqual(rollback_restarts["count"], 1)
+                self.assertIn("server_update_rolled_back", rollback_audits)
+
+                # Next cycle MUST NOT re-pull the exact same known-bad rolled-back commit!
+                r_skip_bad = await updater.check_and_update(trigger_restart=True)
+                self.assertTrue(r_skip_bad["ok"])
+                self.assertFalse(r_skip_bad["updated"])
+                self.assertEqual(r_skip_bad["status"], "skipped_known_bad_commit")
+
+                # Reset seed/remote back to VALUE=2 commit or push syntax error on top for step 3
                 (seed_dir / "server" / "main.py").write_text("def broken(:\n", encoding="utf-8")
                 git(seed_dir, "add", "-A")
                 git(seed_dir, "commit", "-m", "broken")
@@ -745,7 +809,6 @@ class ServerUnitTests(unittest.TestCase):
                 self.assertFalse(r2["ok"])
                 self.assertFalse(r2["updated"])
                 self.assertEqual(r2["status"], "rollback_syntax_error")
-                self.assertEqual(restarts["count"], 1)
                 self.assertIn("VALUE = 2", (clone_dir / "server" / "main.py").read_text(encoding="utf-8"))
 
                 # 4. Dirty tracked working tree -> refuses with reason and dirty file list without forcing

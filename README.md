@@ -101,9 +101,13 @@ No private third-party server is hardcoded anywhere in Custroll. You host your o
   - **Run in Background** system tray mode with tray context menu (`Open Window`, `Settings`, `Disconnect`, `Exit`) and balloon notifications for 2FA alerts, incoming calls, and app updates.
   - Built-in safe self-replacing updater that verifies the Windows PE (`MZ`) header, closes cleanly, swaps the executable, and relaunches automatically.
 - **Direct GitHub Releases Auto-Updater (Apps)**: Both Android and Windows check for and download updates directly from GitHub Releases (both silently in the background and manually via **Check for Updates** inside Settings).
-- **Automatic Server Self-Updates from `origin/main` and Client Reconnection**:
-  - Enabled by default (`AUTO_UPDATE_ENABLED=1`; turn off anytime with the one-line switch `AUTO_UPDATE_ENABLED=0` in `server/.env`).
-  - Fast-forwards cleanly from `origin/main`, refuses to run on a dirty tracked working tree with a clear explanation, validates Python files with `py_compile` (rolling back on syntax or dependency errors), waits for all in-flight commands to drain before restarting, logs the commit hash, subject, and changed files (and records the same entry in the audit log), and notifies both Android and Windows devices with the new version and a one-line summary (persisted across restarts so it is never missed).
+- **Automatic Server Self-Updates from Unsigned `origin/main` (On by Default)**:
+  - Automatic server self-updates are **enabled by default (`AUTO_UPDATE_ENABLED=1`)** and fast-forward directly from **unsigned `origin/main`**.
+  - **Security implication:** Because updates track unsigned `origin/main` automatically, **anyone with commit/push access to the configured `origin/main` repository can execute code on your Custroll server**. If you do not want unattended pulls from `origin/main`, turn it off with one line in `server/.env`:
+    ```env
+    AUTO_UPDATE_ENABLED=0
+    ```
+  - When enabled, the updater refuses to run on a dirty tracked working tree (reporting which files are modified), validates Python syntax with `py_compile`, waits for in-flight commands to drain (retrying on the next cycle if drain times out), verifies `/health` after restart (automatically rolling back to the previous commit if the new commit fails health checks), logs commit hash, subject, and changed files (also written and flushed to the audit log), and notifies Android and Windows devices once the restart is verified.
   - Live auto-update status is exposed in `GET /health` and `GET /api/server/update/status`, and local administrators can trigger an immediate check via `POST http://127.0.0.1:8765/api/server/update/check`.
 
 ---

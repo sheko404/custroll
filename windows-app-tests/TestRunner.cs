@@ -348,7 +348,7 @@ internal static class TestRunner
                             sfEmpty.Show();
                             Assert(sfEmpty.Text == "Settings", $"Expected plain Settings title, got '{sfEmpty.Text}'");
                             Assert(sfEmpty.ServerUrlTextBox.AccessibleName == "Server URL", "Settings Server URL input");
-                            // Hotkey picker capture flow: Space -> combo -> Escape cancels; Space -> combo -> Enter commits + surfaces registration failure
+                            // Hotkey picker capture flow: Space -> combo -> Escape cancels; Space -> failing combo -> Enter keeps previous hotkey & shows error; valid combo commits
                             var origHk = sfEmpty.StopHotkeyTextBox.CommittedHotkey;
                             Assert(sfEmpty.StopHotkeyTextBox.HandlePickerKey(Keys.Space) && sfEmpty.StopHotkeyTextBox.IsCapturing, "Space starts hotkey capture");
                             Assert(sfEmpty.StopHotkeyTextBox.HandlePickerKey(Keys.Control | Keys.Shift | Keys.K), "Combo captured");
@@ -358,9 +358,15 @@ internal static class TestRunner
 
                             Assert(sfEmpty.StopHotkeyTextBox.HandlePickerKey(Keys.Space), "Space starts capture again");
                             Assert(sfEmpty.StopHotkeyTextBox.HandlePickerKey(Keys.Control | Keys.Alt | Keys.X), "Ctrl+Alt+X captured");
-                            Assert(sfEmpty.StopHotkeyTextBox.HandlePickerKey(Keys.Return) && !sfEmpty.StopHotkeyTextBox.IsCapturing, "Enter commits hotkey");
-                            Assert(sfEmpty.StopHotkeyTextBox.CommittedHotkey == "Ctrl+Alt+X", "Committed hotkey updated");
+                            Assert(sfEmpty.StopHotkeyTextBox.HandlePickerKey(Keys.Return) && !sfEmpty.StopHotkeyTextBox.IsCapturing, "Enter attempts hotkey registration");
+                            Assert(sfEmpty.StopHotkeyTextBox.CommittedHotkey == origHk, "Failed registration MUST keep previous hotkey in picker");
+                            Assert(BridgeConfig.GetStopHotkey() == origHk, "Failed registration MUST NOT persist bad hotkey");
                             Assert(sfEmpty.HotkeyStatusLabel.Text.Contains("already in use"), "Registration failure shown on screen");
+
+                            Assert(sfEmpty.StopHotkeyTextBox.HandlePickerKey(Keys.Space), "Space starts capture for valid combo");
+                            Assert(sfEmpty.StopHotkeyTextBox.HandlePickerKey(Keys.Control | Keys.Alt | Keys.Y), "Ctrl+Alt+Y captured");
+                            Assert(sfEmpty.StopHotkeyTextBox.HandlePickerKey(Keys.Return), "Enter commits valid hotkey");
+                            Assert(sfEmpty.StopHotkeyTextBox.CommittedHotkey == "Ctrl+Alt+Y" && BridgeConfig.GetStopHotkey() == "Ctrl+Alt+Y", "Valid hotkey persisted after registration succeeded");
                             BridgeConfig.SetStopHotkey(origHk);
 
                             Assert(BridgeConfig.TryParseHotkey("Ctrl+Shift+Escape", out uint mods, out uint vk) && mods != 0 && vk != 0, "Hotkey parser works");

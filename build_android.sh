@@ -21,6 +21,12 @@ if ! command -v gradle >/dev/null 2>&1; then
     fi
 fi
 
+if [ -z "${KEYSTORE_FILE:-}" ] || [ ! -f "${KEYSTORE_FILE:-}" ] || [ -z "${KEYSTORE_PASSWORD:-}" ] || [ -z "${KEY_ALIAS:-}" ] || [ -z "${KEY_PASSWORD:-}" ]; then
+    echo "Error: Android release signing requires KEYSTORE_FILE, KEYSTORE_PASSWORD, KEY_ALIAS, and KEY_PASSWORD."
+    echo "Refusing to fall back to the debug keystore for a release build."
+    exit 1
+fi
+
 GRADLE_ARGS=("testDebugUnitTest" "assembleRelease")
 if [ -n "${CUSTROLL_SERVER_URL:-}" ]; then
     GRADLE_ARGS+=("-PcustrollServerUrl=${CUSTROLL_SERVER_URL}")

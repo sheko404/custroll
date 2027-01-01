@@ -44,7 +44,10 @@ public sealed class MainForm : Form
 
     private TwoFactorApprovalForm? _active2faForm;
     private ControlStatusOverlayForm? _controlOverlay;
-    private const int StopHotkeyId = 0x5109;
+    private const int StopHotkeyIdA = 0x5109;
+    private const int StopHotkeyIdB = 0x510A;
+    private int _activeStopHotkeyId = StopHotkeyIdA;
+    private string _registeredHotkeySpec = "";
     private bool _hotkeyRegistered;
 
     private readonly WindowsBridgeController _controller;
@@ -494,7 +497,7 @@ public sealed class MainForm : Form
                     _wsClient.Stop();
                 _promptBox.Text = "This device has been forgotten. Enter your Server Pairing Secret in Settings to pair again.";
             },
-            onTryRegisterHotkey: spec => RegisterGlobalStopHotkey(spec));
+            onTryRegisterHotkey: spec => TryApplyGlobalStopHotkey(spec));
         dlg.ShowDialog(this);
         if (serverChanged)
         {
@@ -504,7 +507,8 @@ public sealed class MainForm : Form
             else
                 _ = RequestNewCodeAsync();
         }
-        RegisterGlobalStopHotkey();
+        if (!_hotkeyRegistered)
+            RegisterGlobalStopHotkey();
         RefreshUi();
     }
 
@@ -521,41 +525,70 @@ public sealed class MainForm : Form
         RefreshUi();
     }
 
-    private (bool Ok, string Error) RegisterGlobalStopHotkey(string? overrideSpec = null)
+    private (bool Ok, string Error) TryApplyGlobalStopHotkey(string newSpec)
     {
         if (!IsHandleCreated || IsDisposed) return (false, "Window handle is not ready.");
-        UnregisterGlobalStopHotkey();
-        var spec = string.IsNullOrWhiteSpace(overrideSpec) ? BridgeConfig.GetStopHotkey() : overrideSpec.Trim();
+        var spec = (newSpec ?? "").Trim();
         if (!BridgeConfig.TryParseHotkey(spec, out uint mods, out uint vk))
         {
-            var msg = $"Invalid emergency stop hotkey '{spec}'. Choose a combo with Ctrl, Alt, or Shift in Settings.";
-            BridgeConfig.HotkeyRegistrationError = msg;
-            BridgeConfig.Log(msg);
-            RefreshUi();
-            return (false, msg);
+            return (false, $"Invalid emergency stop hotkey '{spec}'. Choose a combo with Ctrl, Alt, or Shift.");
         }
-        _hotkeyRegistered = NativeWin32.RegisterHotKey(Handle, StopHotkeyId, mods, vk);
-        if (_hotkeyRegistered)
+        if (_hotkeyRegistered && string.Equals(_registeredHotkeySpec, spec, StringComparison.OrdinalIgnoreCase))
         {
+            BridgeConfig.SetStopHotkey(spec);
             BridgeConfig.HotkeyRegistrationError = "";
-            BridgeConfig.Log($"Global emergency stop hotkey registered: {spec}");
             RefreshUi();
             return (true, "");
         }
-        int errCode = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
-        var failMsg = $"Could not register stop hotkey '{spec}' (Win32 error {errCode}; likely used by another app). Change it in Settings.";
-        BridgeConfig.HotkeyRegistrationError = failMsg;
-        BridgeConfig.Log(failMsg);
+
+        // Register the new combo FIRST using the alternate hotkey ID so a failure NEVER
+        // unregisters or loses the existing working emergency stop hotkey.
+        int nextId = _activeStopHotkeyId == StopHotkeyIdA ? StopHotkeyIdB : StopHotkeyIdA;
+        bool registeredNew = NativeWin32.RegisterHotKey(Handle, nextId, mods, vk);
+        if (!registeredNew)
+        {
+            int errCode = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+            var keepNote = _hotkeyRegistered && !string.IsNullOrWhiteSpace(_registeredHotkeySpec)
+                ? $" Keeping previous hotkey '{_registeredHotkeySpec}'."
+                : "";
+            var failMsg = $"Could not register '{spec}' (Win32 error {errCode}; likely used by another app).{keepNote}";
+            BridgeConfig.Log(failMsg);
+            return (false, failMsg);
+        }
+
+        if (_hotkeyRegistered)
+        {
+            try { NativeWin32.UnregisterHotKey(Handle, _activeStopHotkeyId); } catch { }
+        }
+        _activeStopHotkeyId = nextId;
+        _registeredHotkeySpec = spec;
+        _hotkeyRegistered = true;
+        BridgeConfig.SetStopHotkey(spec);
+        BridgeConfig.HotkeyRegistrationError = "";
+        BridgeConfig.Log($"Global emergency stop hotkey registered: {spec}");
         RefreshUi();
-        return (false, failMsg);
+        return (true, "");
+    }
+
+    private (bool Ok, string Error) RegisterGlobalStopHotkey()
+    {
+        var spec = BridgeConfig.GetStopHotkey();
+        var res = TryApplyGlobalStopHotkey(spec);
+        if (!res.Ok && !_hotkeyRegistered)
+        {
+            BridgeConfig.HotkeyRegistrationError = res.Error;
+            RefreshUi();
+        }
+        return res;
     }
 
     private void UnregisterGlobalStopHotkey()
     {
         if (_hotkeyRegistered && IsHandleCreated)
         {
-            try { NativeWin32.UnregisterHotKey(Handle, StopHotkeyId); } catch { }
+            try { NativeWin32.UnregisterHotKey(Handle, _activeStopHotkeyId); } catch { }
             _hotkeyRegistered = false;
+            _registeredHotkeySpec = "";
         }
     }
 
@@ -588,7 +621,7 @@ public sealed class MainForm : Form
 
     protected override void WndProc(ref Message m)
     {
-        if (m.Msg == NativeWin32.WM_HOTKEY && m.WParam.ToInt32() == StopHotkeyId)
+        if (m.Msg == NativeWin32.WM_HOTKEY && _hotkeyRegistered && m.WParam.ToInt32() == _activeStopHotkeyId)
         {
             EmergencyDisconnect();
             return;

@@ -10,6 +10,7 @@ Append-only audit trail for Custroll control requests and lifecycle events.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import datetime
 import hashlib
 import json
@@ -110,6 +111,10 @@ class AuditLog:
         deadline = time.monotonic() + max(0.1, float(timeout))
         while self._queue.unfinished_tasks > 0 and time.monotonic() < deadline:
             time.sleep(0.005)
+
+    def shutdown(self, timeout: float = 5.0) -> None:
+        """Flush all queued audit entries cleanly during process shutdown or re-exec."""
+        self.flush(timeout=timeout)
 
     def append(
         self,
@@ -219,3 +224,4 @@ class AuditLog:
 
 
 audit_log = AuditLog()
+atexit.register(audit_log.flush)
