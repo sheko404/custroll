@@ -398,25 +398,30 @@ public sealed class SettingsForm : Form
 
         StopHotkeyTextBox.HotkeyCommitted += committed =>
         {
-            BridgeConfig.SetStopHotkey(committed);
+            var previous = BridgeConfig.GetStopHotkey();
             if (_onTryRegisterHotkey != null)
             {
                 var (ok, err) = _onTryRegisterHotkey(committed);
                 if (ok)
                 {
+                    BridgeConfig.SetStopHotkey(committed);
+                    StopHotkeyTextBox.SetCommittedValue(committed);
                     HotkeyStatusLabel.ForeColor = Color.FromArgb(74, 222, 128);
                     HotkeyStatusLabel.Text = $"Registered global stop hotkey: {committed}";
                 }
                 else
                 {
+                    // Keep the previous working hotkey persisted and displayed on screen
+                    StopHotkeyTextBox.SetCommittedValue(previous);
                     HotkeyStatusLabel.ForeColor = Color.FromArgb(248, 113, 113);
                     HotkeyStatusLabel.Text = string.IsNullOrWhiteSpace(err)
-                        ? $"Failed to register '{committed}'. Choose another combo."
+                        ? $"Failed to register '{committed}'. Keeping '{previous}'."
                         : err;
                 }
             }
             else
             {
+                BridgeConfig.SetStopHotkey(committed);
                 HotkeyStatusLabel.ForeColor = Color.FromArgb(74, 222, 128);
                 HotkeyStatusLabel.Text = $"Saved global stop hotkey: {committed}";
             }

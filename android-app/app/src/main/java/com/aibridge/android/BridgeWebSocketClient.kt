@@ -320,9 +320,10 @@ class BridgeWebSocketClient(private val context: Context) {
                     return
                 }
                 if (code == 4003) {
-                    BridgeConfig.updateConnectionStatus("Device revoked")
-                    BridgeConfig.log("Device revoked by server ($code $reason). Re-pair in Settings.")
-                    scheduleReconnect(explicitDelaySec = 60L)
+                    shouldRun = false
+                    BridgeConfig.isBridgeRunning = false
+                    BridgeConfig.updateConnectionStatus("Device revoked — re-pair in Settings")
+                    BridgeConfig.log("Device revoked by server ($code $reason). Auto-reconnect stopped; re-pair in Settings.")
                     return
                 }
                 if (serverRestarting || code == 1012) {

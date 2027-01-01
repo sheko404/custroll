@@ -130,6 +130,27 @@ class DeviceHub:
             await asyncio.sleep(max(0.01, float(poll_interval)))
         return True
 
+    async def broadcast_update_notice(
+        self,
+        get_notice_fn: Any,
+        mark_delivered_fn: Any,
+    ) -> int:
+        """Push a post-restart `server_updated` notice to any already-connected devices."""
+        async with self._lock:
+            sessions = list(self._devices.values())
+        delivered = 0
+        for sess in sessions:
+            notice = get_notice_fn(sess.device_id)
+            if notice is None:
+                continue
+            try:
+                await sess.websocket.send_json(notice)
+                mark_delivered_fn(sess.device_id)
+                delivered += 1
+            except Exception:
+                pass
+        return delivered
+
     async def notify_all_restarting(
         self,
         reason: str = "server_update",

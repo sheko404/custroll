@@ -5,6 +5,8 @@ server/two_factor.json
 server/audit.jsonl
 server/audit.jsonl.*
 server/last_update_notice.json
+server/pending_restart.json
+server/bad_commits.json
 server/version.json
 server/windows_version.json
 server/venv/

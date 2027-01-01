@@ -438,9 +438,22 @@ async def main():
             assert len(aud_entries) >= 2 and aud_entries[0]["endpoint"] and aud_entries[0]["two_factor_decision"], aud_entries
             print(f"[PASS] 7b. Audit trail recorded {len(aud_entries)} entries and rejected agent code")
 
-            # 7c. Pairing secret rotation + device revocation (DELETE /api/devices/{device_id})
+            # 7c. Pairing secret rotation (requires BOTH device credential AND current pairing secret)
+            #     + strict self-only device revocation (DELETE /api/devices/{device_id})
             assert (await client.post("/api/pairing/rotate", headers={"Authorization": f"Bearer {and_code}"})).status_code == 401
-            r_pair_rot = await client.post("/api/pairing/rotate", headers={"Authorization": f"Bearer {and_secret}"})
+            # Device secret ALONE without current pairing secret MUST be rejected (401)!
+            assert (await client.post("/api/pairing/rotate", headers={"Authorization": f"Bearer {and_secret}"})).status_code == 401
+            # Wrong current pairing secret MUST be rejected (401)!
+            assert (
+                await client.post(
+                    "/api/pairing/rotate",
+                    headers={"Authorization": f"Bearer {and_secret}", "X-Custroll-Pairing-Secret": "cpair_wrong"},
+                )
+            ).status_code == 401
+            r_pair_rot = await client.post(
+                "/api/pairing/rotate",
+                headers={"Authorization": f"Bearer {and_secret}", "X-Custroll-Pairing-Secret": PAIRING_SECRET},
+            )
             assert r_pair_rot.status_code == 200 and r_pair_rot.json()["previous_invalidated"] is True, r_pair_rot.text
             rotated_pairing_secret = r_pair_rot.json()["pairing_secret"]
             assert (await client.post("/api/devices/pair", headers={"X-Custroll-Pairing-Secret": PAIRING_SECRET}, json={"label": "old-pair"})).status_code == 401
@@ -453,14 +466,17 @@ async def main():
             eph_secret = r_new_pair.json()["device_secret"]
             eph_code = r_new_pair.json()["code"]
             eph_ticket = (await client.post("/api/ws/ticket", headers={"Authorization": f"Bearer {eph_secret}"})).json()["ticket"]
-            # Agent code cannot revoke device
+            # Agent code cannot revoke device (401)
             assert (await client.delete("/api/devices/dev-ephemeral-01", headers={"Authorization": f"Bearer {eph_code}"})).status_code == 401
-            # Device credential revokes device -> kills secret, code, and WS ticket
+            # Another paired device (and_secret) CANNOT revoke dev-ephemeral-01 (403 Forbidden)!
+            r_cross_del = await client.delete("/api/devices/dev-ephemeral-01", headers={"Authorization": f"Bearer {and_secret}"})
+            assert r_cross_del.status_code == 403, f"Expected 403 cross-device revoke block, got {r_cross_del.status_code}"
+            # Device revokes ITSELF -> kills secret, code, and WS ticket
             r_del = await client.delete("/api/devices/dev-ephemeral-01", headers={"Authorization": f"Bearer {eph_secret}"})
             assert r_del.status_code == 200 and r_del.json()["tickets_killed"] == 1, r_del.text
             assert (await client.get("/api/2fa/settings", headers={"Authorization": f"Bearer {eph_secret}"})).status_code == 401
             assert (await client.get("/api/devices", headers={"Authorization": f"Bearer {eph_code}"})).status_code == 401
-            print("[PASS] 7c. POST /api/pairing/rotate & DELETE /api/devices/{device_id} verified")
+            print("[PASS] 7c. Dual-auth POST /api/pairing/rotate & self-only DELETE /api/devices/{device_id} verified")
 
             # 8. Offline device with 2FA enabled -> HTTP 403 (2fa_device_offline)
             await and_dev.close()

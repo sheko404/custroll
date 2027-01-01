@@ -17,6 +17,7 @@ public sealed class BridgeWebSocketClient : IDisposable
     private volatile bool _serverRestarting;
     private int _requestedReconnectDelaySec = 2;
     private volatile int _lockoutBackoffSec = 0;
+    private volatile bool _revokedStop = false;
 
     public BridgeWebSocketClient(WindowsBridgeController controller)
     {
@@ -163,6 +164,7 @@ public sealed class BridgeWebSocketClient : IDisposable
             }
 
             _lockoutBackoffSec = 0;
+            _revokedStop = false;
             try
             {
                 BridgeConfig.ConnectionStatus = "Connecting...";
@@ -213,7 +215,15 @@ public sealed class BridgeWebSocketClient : IDisposable
                 if (_activeWs == ws) _activeWs = null;
             }
 
-            if (ct.IsCancellationRequested) break;
+            if (ct.IsCancellationRequested || _revokedStop)
+            {
+                if (_revokedStop)
+                {
+                    BridgeConfig.IsBridgeRunning = false;
+                    BridgeConfig.NotifyListeners();
+                }
+                break;
+            }
             if (_lockoutBackoffSec > 0)
             {
                 int waitSec = Math.Clamp(_lockoutBackoffSec, 15, 600);
@@ -262,9 +272,9 @@ public sealed class BridgeWebSocketClient : IDisposable
                     }
                     else if (closeCode == 4003)
                     {
-                        _lockoutBackoffSec = 60;
-                        BridgeConfig.ConnectionStatus = "Device revoked";
-                        BridgeConfig.Log($"Device revoked ({closeCode} {result.CloseStatusDescription}). Re-pair in Settings.");
+                        _revokedStop = true;
+                        BridgeConfig.ConnectionStatus = "Device revoked — re-pair in Settings";
+                        BridgeConfig.Log($"Device revoked ({closeCode} {result.CloseStatusDescription}). Auto-reconnect stopped; re-pair in Settings.");
                     }
                     else if (closeCode == 1012 || _serverRestarting)
                     {

@@ -138,15 +138,60 @@ class CodeStore:
     def get_pairing_secret(self) -> str:
         return self._pairing_secret
 
-    def rotate_pairing_secret(self) -> str:
-        """Generate a new pairing secret and immediately invalidate the old one."""
+    def rotate_pairing_secret(self, env_file: Path | None = None) -> dict[str, Any]:
+        """
+        Generate a new pairing secret and immediately invalidate the old one.
+        If `server/.env` contains `CUSTROLL_PAIRING_SECRET=...`, updates it in place
+        (0600 permissions); otherwise returns a clear warning if the env var still holds
+        an old value externally.
+        """
         new_secret = generate_pairing_secret()
         self._pairing_secret = new_secret
-        env_pairing = (os.getenv("CUSTROLL_PAIRING_SECRET") or "").strip()
-        if env_pairing:
-            self._pairing_env_seed = hash_secret(env_pairing)
+        env_path = env_file if env_file is not None else (self.path.parent / ".env")
+        env_updated = False
+        warning = ""
+        had_env_var = bool((os.getenv("CUSTROLL_PAIRING_SECRET") or "").strip())
+
+        if env_path.exists():
+            try:
+                lines = env_path.read_text(encoding="utf-8").splitlines()
+                replaced = False
+                out_lines: list[str] = []
+                for ln in lines:
+                    if ln.lstrip().startswith("CUSTROLL_PAIRING_SECRET="):
+                        out_lines.append(f"CUSTROLL_PAIRING_SECRET={new_secret}")
+                        replaced = True
+                    else:
+                        out_lines.append(ln)
+                if replaced:
+                    tmp_env = env_path.with_name(env_path.name + ".tmp")
+                    tmp_env.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+                    try:
+                        os.chmod(tmp_env, 0o600)
+                    except OSError:
+                        pass
+                    os.replace(tmp_env, env_path)
+                    env_updated = True
+                    if had_env_var:
+                        os.environ["CUSTROLL_PAIRING_SECRET"] = new_secret
+            except OSError as exc:
+                warning = f"Could not update {env_path}: {exc}. It may still hold the old CUSTROLL_PAIRING_SECRET."
+
+        if had_env_var and not env_updated and not warning:
+            warning = (
+                "CUSTROLL_PAIRING_SECRET is set in the process environment (outside server/.env) "
+                "and still holds the previous secret. Update your environment/systemd config to match."
+            )
+
+        cur_env = (os.getenv("CUSTROLL_PAIRING_SECRET") or "").strip()
+        if cur_env:
+            self._pairing_env_seed = hash_secret(cur_env)
         self._save()
-        return new_secret
+        return {
+            "pairing_secret": new_secret,
+            "env_updated": env_updated,
+            "warning": warning,
+        }
 
     def verify_pairing_secret(self, raw_secret: str) -> bool:
         provided = (raw_secret or "").strip()
@@ -156,8 +201,8 @@ class CodeStore:
         return hmac.compare_digest(provided, expected)
 
     def has_legacy_unpaired_codes(self) -> bool:
-        """Return True when legacy codes exist on disk with zero paired devices."""
-        return bool(self._codes) and len(self._devices) == 0
+        """Return True ONLY when codes were loaded from an existing codes.json with zero paired devices."""
+        return self.loaded_from_existing_file and bool(self._codes) and len(self._devices) == 0
 
     def format_legacy_upgrade_warning(self) -> str:
         if not self.has_legacy_unpaired_codes():
@@ -385,7 +430,13 @@ class CodeStore:
 def check_rate_limit(client_ip: str) -> bool:
     now = time.time()
     recent = [t for t in _failed_attempts.get(client_ip, []) if now - t < 60.0]
-    _failed_attempts[client_ip] = recent
+    if recent:
+        _failed_attempts[client_ip] = recent
+    else:
+        _failed_attempts.pop(client_ip, None)
+    if len(_failed_attempts) > 5000:
+        for ip_k in [k for k, v in _failed_attempts.items() if not v or (now - v[-1]) >= 60.0]:
+            _failed_attempts.pop(ip_k, None)
     return len(recent) < MAX_FAILS_PER_MIN
 
 

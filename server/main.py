@@ -140,6 +140,7 @@ def require_device_credential(request: Request) -> dict[str, Any]:
         record_failed_attempt(ip)
         record_code_failure(raw)
         raise HTTPException(status_code=401, detail="Invalid or missing device credential")
+    clear_code_failures(raw)
     return dev
 
 
@@ -165,6 +166,7 @@ def require_code_only(request: Request) -> str:
         record_failed_attempt(ip)
         record_code_failure(raw)
         raise HTTPException(status_code=401, detail="Invalid or missing 8-character pairing code")
+    clear_code_failures(raw)
     return valid
 
 
@@ -257,14 +259,20 @@ async def lifespan(app: FastAPI):
     if legacy_warn:
         print(legacy_warn, flush=True)
 
-    def _audit_server_update(commit: str, subject: str, changed_files: list[str], version: str) -> None:
+    def _audit_server_update(
+        commit: str,
+        subject: str,
+        changed_files: list[str],
+        version: str,
+        decision: str = "server_updated",
+    ) -> None:
         audit_log.append(
             owner_code="SYSTEM",
             device_id="server",
             client_ip="127.0.0.1",
             agent_name=f"auto-updater ({commit})",
             endpoint=f"SYSTEM auto_update v{version}: {subject}",
-            two_factor_decision="server_updated",
+            two_factor_decision=decision,
             status_code=200,
             details={
                 "commit": commit,
@@ -274,10 +282,18 @@ async def lifespan(app: FastAPI):
             },
         )
 
+    async def _broadcast_notice() -> int:
+        return await hub.broadcast_update_notice(
+            get_notice_fn=lambda did: server_updater.get_pending_update_notice(did, current_version=APP_VERSION),
+            mark_delivered_fn=server_updater.mark_update_notice_delivered,
+        )
+
     server_updater.configure_callbacks(
         on_notify_clients=hub.notify_all_restarting,
         on_wait_for_drain=hub.wait_for_drain,
         on_audit_update=_audit_server_update,
+        on_flush_audit=audit_log.flush,
+        on_broadcast_update_notice=_broadcast_notice,
     )
     server_updater.start()
     try:
@@ -285,6 +301,7 @@ async def lifespan(app: FastAPI):
             yield
     finally:
         await server_updater.stop()
+        audit_log.shutdown()
 
 
 app = FastAPI(
@@ -518,6 +535,10 @@ class NewCodeReq(BaseModel):
     label: str = ""
 
 
+class RotatePairingReq(BaseModel):
+    current_pairing_secret: str = ""
+
+
 @app.post("/api/devices/pair")
 async def api_pair_device(request: Request, req: PairDeviceReq | None = None):
     """Pair a new device using the server pairing secret. Returns a long random device_secret and 8-char agent code."""
@@ -560,10 +581,15 @@ async def api_revoke_device(
     device: dict[str, Any] = Depends(require_device_credential),
 ):
     """
-    Revoke a paired device (device-credential only):
+    Revoke a paired device (device-credential only; a device may ONLY revoke itself):
     removes its device record, unbinds/revokes its code, kills its WS tickets,
     and disconnects any active WebSocket session.
     """
+    if device["device_id"] != device_id:
+        raise HTTPException(
+            status_code=403,
+            detail="A device credential may only revoke its own device record.",
+        )
     revoked = code_store.revoke_device(device_id)
     if revoked is None:
         raise HTTPException(status_code=404, detail=f"Device '{device_id}' not found")
@@ -598,25 +624,47 @@ async def api_revoke_device(
 @app.post("/api/pairing/rotate")
 async def api_rotate_pairing_secret(
     request: Request,
+    req: RotatePairingReq | None = None,
     device: dict[str, Any] = Depends(require_device_credential),
 ):
-    """Rotate the server pairing secret (device-credential only) and immediately invalidate the old one."""
-    new_secret = code_store.rotate_pairing_secret()
+    """
+    Rotate the server pairing secret (requires BOTH a valid device credential AND
+    the current server pairing secret via X-Custroll-Pairing-Secret or body
+    `current_pairing_secret`), so one stolen device secret cannot lock out pairing.
+    """
+    ip = _client_ip(request)
+    provided_pairing = (
+        request.headers.get("x-custroll-pairing-secret", "").strip()
+        or (req.current_pairing_secret.strip() if req else "")
+    )
+    if not code_store.verify_pairing_secret(provided_pairing):
+        record_failed_attempt(ip)
+        raise HTTPException(
+            status_code=401,
+            detail="Current server pairing secret is required (via X-Custroll-Pairing-Secret header or current_pairing_secret body field).",
+        )
+    rot = code_store.rotate_pairing_secret()
+    new_secret = rot["pairing_secret"]
     audit_log.append(
         owner_code=device["owner_code"],
         device_id=device["device_id"],
-        client_ip=_client_ip(request),
+        client_ip=ip,
         agent_name=device.get("label") or device["device_id"],
         endpoint="POST /api/pairing/rotate",
         two_factor_decision="pairing_secret_rotated",
         status_code=200,
+        details={"env_updated": rot["env_updated"]},
     )
-    return {
+    resp: dict[str, Any] = {
         "ok": True,
         "pairing_secret": new_secret,
         "previous_invalidated": True,
+        "env_updated": rot["env_updated"],
         "codes_file": str(code_store.path.resolve()),
     }
+    if rot.get("warning"):
+        resp["warning"] = rot["warning"]
+    return resp
 
 
 @app.post("/api/codes/new")
