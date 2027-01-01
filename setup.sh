@@ -110,7 +110,7 @@ step_configure_server_and_service() {
     cur_port="$(load_env_value PORT "8765")"
     cur_repo="$(load_env_value GITHUB_REPO "$GITHUB_REPO_DEFAULT")"
     cur_geoip="$(load_env_value TWO_FACTOR_GEOIP_ENABLED "1")"
-    cur_autoupd="$(load_env_value AUTO_UPDATE_ENABLED "0")"
+    cur_autoupd="$(load_env_value AUTO_UPDATE_ENABLED "1")"
     cur_autoupd_int="$(load_env_value AUTO_UPDATE_INTERVAL_SECONDS "300")"
     cur_branch="$(load_env_value AUTO_UPDATE_BRANCH "main")"
     cur_pair_secret="$(load_env_value CUSTROLL_PAIRING_SECRET "")"
@@ -139,12 +139,11 @@ CUSTROLL_PAIRING_SECRET=${pair_secret}
 TWO_FACTOR_GEOIP_ENABLED=${geoip}
 TWO_FACTOR_ALLOW_ALWAYS_TTL_SECONDS=2592000
 AUTO_UPDATE_ENABLED=${autoupd}
-AUTO_UPDATE_REQUIRE_SIGNED_TAG=1
-AUTO_UPDATE_TAG_PATTERN=v*
 AUTO_UPDATE_INTERVAL_SECONDS=${autoupd_int}
 AUTO_UPDATE_REMOTE=origin
 AUTO_UPDATE_BRANCH=${branch}
 AUTO_UPDATE_INSTALL_DEPS=1
+AUTO_UPDATE_DRAIN_TIMEOUT_SECONDS=60
 EOF
     chmod 600 "$ENV_FILE"
     echo "Saved configuration to $ENV_FILE."

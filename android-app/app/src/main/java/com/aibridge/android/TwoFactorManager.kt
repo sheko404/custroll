@@ -182,7 +182,6 @@ object TwoFactorManager {
     fun syncSettingToServer(ctx: Context, enabled: Boolean, onDone: ((Boolean) -> Unit)? = null) {
         val appCtx = ctx.applicationContext
         BridgeConfig.setTwoFactorEnabled(appCtx, enabled)
-        BridgeWebSocketClient.activeClient?.sendTwoFactorSetting(enabled)
 
         val devSecret = BridgeConfig.getDeviceSecret(appCtx)
         val deviceId = BridgeConfig.getDeviceId(appCtx)

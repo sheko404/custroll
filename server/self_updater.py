@@ -1,23 +1,29 @@
 """
 Automatic periodic self-updater for the Custroll bridge server.
 
-- Periodically fetches the configured Git branch (default: origin/main).
-- Fast-forwards cleanly when new commits arrive without touching untracked runtime
-  files (.env, codes.json, two_factor.json, venv).
+- Enabled by default (`AUTO_UPDATE_ENABLED=1`; set `AUTO_UPDATE_ENABLED=0` to disable).
+- Fast-forwards cleanly from `origin/main` without touching untracked runtime
+  files (.env, codes.json, two_factor.json, audit.jsonl, venv).
+- Refuses to run on a dirty tracked working tree and reports why instead of forcing.
 - Validates all server Python files with py_compile before applying; rolls back
   automatically if any syntax error or dependency install failure occurs.
 - Installs updated Python dependencies automatically when server/requirements.txt changes.
-- Notifies every connected Android & Windows WebSocket client with a `server_restarting`
-  control frame (and WebSocket close code 1012) so clients reconnect immediately,
-  then triggers a clean server restart (via systemd Restart=always or in-place re-exec).
+- Logs every update with commit hash, subject, and changed files, and records the same
+  entry in the audit log.
+- Never restarts while a command is in flight: waits for the active command queue to drain.
+- Persists a restart-safe update notice (`last_update_notice.json`) so connected and
+  reconnecting Android & Windows clients are notified of the new version and one-line
+  summary of what changed without missing it across a restart.
 """
 from __future__ import annotations
 
 import asyncio
 import atexit
 import hashlib
+import json
 import logging
 import os
+import re
 import signal
 import sys
 import time
@@ -27,6 +33,7 @@ from typing import Any, Awaitable, Callable
 logger = logging.getLogger("custroll.self_updater")
 
 SERVER_DIR = Path(__file__).resolve().parent
+NOTICE_MAX_AGE_SECONDS = 7 * 86400
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -40,6 +47,19 @@ def _file_sha256(path: Path) -> str:
     if not path.exists():
         return ""
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _extract_app_version(server_dir: Path, fallback: str = "") -> str:
+    main_py = server_dir / "main.py"
+    if main_py.exists():
+        try:
+            text = main_py.read_text(encoding="utf-8", errors="replace")
+            m = re.search(r'^APP_VERSION\s*=\s*["\']([^"\']+)["\']', text, re.MULTILINE)
+            if m:
+                return m.group(1).strip()
+        except OSError:
+            pass
+    return fallback
 
 
 async def _run_cmd(cmd: list[str], cwd: Path, timeout: float = 120.0) -> tuple[int, str, str]:
@@ -73,36 +93,37 @@ class ServerAutoUpdater:
         interval_seconds: int | None = None,
         remote: str | None = None,
         branch: str | None = None,
-        require_signed_tag: bool | None = None,
-        tag_pattern: str | None = None,
         install_deps: bool | None = None,
         reconnect_delay_ms: int | None = None,
+        drain_timeout_seconds: float | None = None,
         on_notify_clients: Callable[[str, str, int], Awaitable[int]] | None = None,
+        on_wait_for_drain: Callable[[float], Awaitable[bool]] | None = None,
+        on_audit_update: Callable[[str, str, list[str], str], None] | None = None,
         on_trigger_restart: Callable[[], None] | None = None,
     ) -> None:
         self.server_dir = Path(server_dir) if server_dir else SERVER_DIR
-        # Opt-in and OFF by default so servers never silently pull unverified remote code
-        self.enabled = _env_bool("AUTO_UPDATE_ENABLED", False) if enabled is None else enabled
+        self.notice_path = self.server_dir / "last_update_notice.json"
+        # Enabled by default; one-line switch AUTO_UPDATE_ENABLED=0 turns it off
+        self.enabled = _env_bool("AUTO_UPDATE_ENABLED", True) if enabled is None else enabled
         raw_interval = int(os.getenv("AUTO_UPDATE_INTERVAL_SECONDS", "300")) if interval_seconds is None else int(interval_seconds)
         self.interval_seconds = max(30, raw_interval) if interval_seconds is None else max(1, raw_interval)
         self.remote = (os.getenv("AUTO_UPDATE_REMOTE", "origin") if remote is None else remote).strip() or "origin"
         self.branch = (os.getenv("AUTO_UPDATE_BRANCH", "main") if branch is None else branch).strip() or "main"
-        self.require_signed_tag = (
-            _env_bool("AUTO_UPDATE_REQUIRE_SIGNED_TAG", True)
-            if require_signed_tag is None
-            else bool(require_signed_tag)
-        )
-        self.tag_pattern = (
-            os.getenv("AUTO_UPDATE_TAG_PATTERN", "v*") if tag_pattern is None else tag_pattern
-        ).strip() or "v*"
         self.install_deps = _env_bool("AUTO_UPDATE_INSTALL_DEPS", True) if install_deps is None else install_deps
         self.reconnect_delay_ms = (
             int(os.getenv("AUTO_UPDATE_RECONNECT_DELAY_MS", "1500"))
             if reconnect_delay_ms is None
             else int(reconnect_delay_ms)
         )
+        self.drain_timeout_seconds = (
+            float(os.getenv("AUTO_UPDATE_DRAIN_TIMEOUT_SECONDS", "60"))
+            if drain_timeout_seconds is None
+            else max(0.1, float(drain_timeout_seconds))
+        )
 
         self._on_notify_clients = on_notify_clients
+        self._on_wait_for_drain = on_wait_for_drain
+        self._on_audit_update = on_audit_update
         self._on_trigger_restart = on_trigger_restart
 
         self._lock = asyncio.Lock()
@@ -116,24 +137,30 @@ class ServerAutoUpdater:
         self.last_update_at: float | None = None
         self.last_status: str = "idle"
         self.last_error: str = ""
+        self.last_update_summary: str = ""
+        self.last_changed_files: list[str] = []
         self.updating: bool = False
         self.restart_pending: bool = False
 
     def configure_callbacks(
         self,
         on_notify_clients: Callable[[str, str, int], Awaitable[int]] | None = None,
+        on_wait_for_drain: Callable[[float], Awaitable[bool]] | None = None,
+        on_audit_update: Callable[[str, str, list[str], str], None] | None = None,
         on_trigger_restart: Callable[[], None] | None = None,
     ) -> None:
         if on_notify_clients is not None:
             self._on_notify_clients = on_notify_clients
+        if on_wait_for_drain is not None:
+            self._on_wait_for_drain = on_wait_for_drain
+        if on_audit_update is not None:
+            self._on_audit_update = on_audit_update
         if on_trigger_restart is not None:
             self._on_trigger_restart = on_trigger_restart
 
     def status(self) -> dict[str, Any]:
         return {
             "enabled": self.enabled,
-            "require_signed_tag": self.require_signed_tag,
-            "tag_pattern": self.tag_pattern,
             "interval_seconds": self.interval_seconds,
             "remote": self.remote,
             "branch": self.branch,
@@ -142,9 +169,100 @@ class ServerAutoUpdater:
             "last_update_at": self.last_update_at,
             "last_status": self.last_status,
             "last_error": self.last_error,
+            "last_update_summary": self.last_update_summary,
+            "last_changed_files": list(self.last_changed_files),
             "updating": self.updating,
             "restart_pending": self.restart_pending,
         }
+
+    def _save_update_notice(
+        self,
+        commit_short: str,
+        version: str,
+        summary: str,
+        changed_files: list[str],
+    ) -> dict[str, Any]:
+        notice = {
+            "update_id": commit_short,
+            "version": version,
+            "commit": commit_short,
+            "summary": summary or f"Updated to commit {commit_short}",
+            "changed_files": list(changed_files),
+            "applied_at": int(time.time()),
+            "notified_devices": [],
+        }
+        try:
+            tmp = self.notice_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(notice, indent=2), encoding="utf-8")
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, self.notice_path)
+        except OSError as exc:
+            logger.warning("Could not persist update notice: %s", exc)
+        return notice
+
+    def _load_update_notice(self) -> dict[str, Any] | None:
+        if not self.notice_path.exists():
+            return None
+        try:
+            data = json.loads(self.notice_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("update_id"):
+                return data
+        except Exception:
+            pass
+        return None
+
+    def get_pending_update_notice(self, device_id: str, current_version: str = "") -> dict[str, Any] | None:
+        """
+        Return a restart-surviving `server_updated` payload for `device_id` if an update
+        was applied recently and this device has not yet been notified.
+        """
+        dev_id = (device_id or "").strip()
+        if not dev_id:
+            return None
+        notice = self._load_update_notice()
+        if not notice:
+            return None
+        applied_at = int(notice.get("applied_at") or 0)
+        if applied_at and (time.time() - applied_at) > NOTICE_MAX_AGE_SECONDS:
+            return None
+        notified = [str(d) for d in notice.get("notified_devices", [])]
+        if dev_id in notified:
+            return None
+        ver = str(notice.get("version") or "").strip() or current_version
+        return {
+            "type": "server_updated",
+            "update_id": str(notice["update_id"]),
+            "version": ver,
+            "commit": str(notice.get("commit", notice["update_id"])),
+            "summary": str(notice.get("summary", "")),
+            "changed_files": list(notice.get("changed_files", [])),
+            "applied_at": applied_at,
+        }
+
+    def mark_update_notice_delivered(self, device_id: str) -> None:
+        dev_id = (device_id or "").strip()
+        if not dev_id:
+            return
+        notice = self._load_update_notice()
+        if not notice:
+            return
+        notified = [str(d) for d in notice.get("notified_devices", [])]
+        if dev_id not in notified:
+            notified.append(dev_id)
+            notice["notified_devices"] = notified
+            try:
+                tmp = self.notice_path.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(notice, indent=2), encoding="utf-8")
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
+                os.replace(tmp, self.notice_path)
+            except OSError:
+                pass
 
     async def _detect_repo_root(self) -> Path | None:
         if self.repo_root is not None and (self.repo_root / ".git").exists():
@@ -174,10 +292,6 @@ class ServerAutoUpdater:
             self._on_trigger_restart()
             return
 
-        # Under systemd (INVOCATION_ID set) or explicit exit mode, graceful SIGTERM lets
-        # the service manager restart the unit cleanly (Restart=always).
-        # Under standalone terminal execution, register an atexit re-exec so the process
-        # replaces itself right after uvicorn closes its listening socket.
         under_systemd = bool(os.getenv("INVOCATION_ID"))
         restart_mode = os.getenv("AUTO_UPDATE_RESTART_MODE", "auto").strip().lower()
         should_reexec = (restart_mode == "exec") or (restart_mode == "auto" and not under_systemd)
@@ -217,112 +331,76 @@ class ServerAutoUpdater:
                 return {"ok": False, "updated": False, "status": self.last_status, "error": self.last_error}
             self.current_commit = old_commit
 
-            # Fetch latest commits/tags from remote
-            if self.require_signed_tag:
-                rc_fetch, _, fetch_err = await _run_cmd(
-                    ["git", "fetch", self.remote, "--tags", "--quiet"],
+            # Refuse to run on a dirty tracked working tree and report why instead of forcing
+            rc_diff1, _, _ = await _run_cmd(["git", "diff", "--quiet"], cwd=repo, timeout=15.0)
+            rc_diff2, _, _ = await _run_cmd(["git", "diff", "--cached", "--quiet"], cwd=repo, timeout=15.0)
+            if rc_diff1 != 0 or rc_diff2 != 0:
+                _, dirty_out, _ = await _run_cmd(
+                    ["git", "status", "--porcelain", "--untracked-files=no"],
                     cwd=repo,
-                    timeout=60.0,
+                    timeout=15.0,
                 )
-            else:
-                rc_fetch, _, fetch_err = await _run_cmd(
-                    ["git", "fetch", self.remote, self.branch, "--quiet"],
-                    cwd=repo,
-                    timeout=60.0,
+                dirty_files = [ln.strip() for ln in dirty_out.splitlines() if ln.strip()]
+                detail = ", ".join(dirty_files[:8]) if dirty_files else "tracked files modified"
+                self.last_status = "skipped_dirty_tree"
+                self.last_error = (
+                    f"Refusing to auto-update on a dirty working tree ({detail}). "
+                    "Commit, stash, or revert local changes first."
                 )
+                logger.warning("%s", self.last_error)
+                print(f"[CUSTROLL AUTO-UPDATE] {self.last_error}", flush=True)
+                return {
+                    "ok": False,
+                    "updated": False,
+                    "status": self.last_status,
+                    "error": self.last_error,
+                    "dirty_files": dirty_files,
+                }
+
+            # Fetch latest commits from origin/main (fast-forward only, no tag/signature gate)
+            rc_fetch, _, fetch_err = await _run_cmd(
+                ["git", "fetch", self.remote, self.branch, "--quiet"],
+                cwd=repo,
+                timeout=60.0,
+            )
             if rc_fetch != 0:
                 self.last_status = "fetch_failed"
                 self.last_error = fetch_err or "git fetch failed"
                 logger.warning("Auto-update fetch failed: %s", self.last_error)
                 return {"ok": False, "updated": False, "status": self.last_status, "error": self.last_error}
 
-            target_tag = ""
-            if self.require_signed_tag:
-                rc_tags, tags_out, _ = await _run_cmd(
-                    ["git", "tag", "-l", self.tag_pattern, "--sort=-v:refname"],
-                    cwd=repo,
-                    timeout=15.0,
-                )
-                tags = [t.strip() for t in tags_out.splitlines() if t.strip()] if rc_tags == 0 else []
-                if not tags:
-                    self.last_status = "no_signed_tag"
-                    self.last_error = f"No tag matching '{self.tag_pattern}' found."
-                    return {"ok": False, "updated": False, "status": self.last_status, "error": self.last_error}
-                target_tag = tags[0]
-                rc_ver, _, ver_err = await _run_cmd(
-                    ["git", "verify-tag", target_tag],
-                    cwd=repo,
-                    timeout=20.0,
-                )
-                if rc_ver != 0:
-                    self.last_status = "unsigned_tag_rejected"
-                    self.last_error = ver_err or f"Tag '{target_tag}' failed cryptographic signature verification."
-                    logger.warning("Refusing unsigned/unverified tag %s: %s", target_tag, self.last_error)
-                    return {"ok": False, "updated": False, "status": self.last_status, "error": self.last_error}
-                rc_tcommit, target_commit, _ = await _run_cmd(
-                    ["git", "rev-parse", f"{target_tag}^{{commit}}"],
-                    cwd=repo,
-                    timeout=15.0,
-                )
-                if rc_tcommit != 0 or not target_commit:
-                    self.last_status = "git_error"
-                    self.last_error = f"Failed to resolve commit for tag {target_tag}"
-                    return {"ok": False, "updated": False, "status": self.last_status, "error": self.last_error}
-                if target_commit == old_commit:
-                    self.last_status = "up_to_date"
-                    return {"ok": True, "updated": False, "status": "up_to_date", "commit": old_commit[:12], "tag": target_tag}
-                behind_count = 1
-            else:
-                remote_ref = f"{self.remote}/{self.branch}"
-                rc_cnt, cnt_out, cnt_err = await _run_cmd(
-                    ["git", "rev-list", "--count", f"HEAD..{remote_ref}"],
-                    cwd=repo,
-                    timeout=15.0,
-                )
-                if rc_cnt != 0:
-                    self.last_status = "rev_list_failed"
-                    self.last_error = cnt_err or f"Could not compare HEAD..{remote_ref}"
-                    return {"ok": False, "updated": False, "status": self.last_status, "error": self.last_error}
-
-                behind_count = int(cnt_out or "0")
-                if behind_count <= 0:
-                    self.last_status = "up_to_date"
-                    return {
-                        "ok": True,
-                        "updated": False,
-                        "status": "up_to_date",
-                        "commit": old_commit[:12],
-                    }
-
-            # Ensure tracked source files are clean (untracked .env / codes.json / two_factor.json are fine)
-            rc_diff1, _, _ = await _run_cmd(["git", "diff", "--quiet"], cwd=repo, timeout=15.0)
-            rc_diff2, _, _ = await _run_cmd(["git", "diff", "--cached", "--quiet"], cwd=repo, timeout=15.0)
-            if rc_diff1 != 0 or rc_diff2 != 0:
-                self.last_status = "skipped_dirty_tree"
-                self.last_error = "Local modifications exist in tracked files; skipping automatic pull."
-                logger.warning("%s", self.last_error)
+            remote_ref = f"{self.remote}/{self.branch}"
+            rc_cnt, cnt_out, cnt_err = await _run_cmd(
+                ["git", "rev-list", "--count", f"HEAD..{remote_ref}"],
+                cwd=repo,
+                timeout=15.0,
+            )
+            if rc_cnt != 0:
+                self.last_status = "rev_list_failed"
+                self.last_error = cnt_err or f"Could not compare HEAD..{remote_ref}"
                 return {"ok": False, "updated": False, "status": self.last_status, "error": self.last_error}
+
+            behind_count = int(cnt_out or "0")
+            if behind_count <= 0:
+                self.last_status = "up_to_date"
+                return {
+                    "ok": True,
+                    "updated": False,
+                    "status": "up_to_date",
+                    "commit": old_commit[:12],
+                }
 
             self.updating = True
             req_file = self.server_dir / "requirements.txt"
             old_req_hash = _file_sha256(req_file)
 
             try:
-                if self.require_signed_tag and target_tag:
-                    logger.info("Verified signed tag %s; checking out...", target_tag)
-                    rc_pull, _, pull_err = await _run_cmd(
-                        ["git", "checkout", "--quiet", target_tag],
-                        cwd=repo,
-                        timeout=60.0,
-                    )
-                else:
-                    remote_ref = f"{self.remote}/{self.branch}"
-                    logger.info("Found %d new commit(s) on %s; pulling update...", behind_count, remote_ref)
-                    rc_pull, _, pull_err = await _run_cmd(
-                        ["git", "pull", "--ff-only", self.remote, self.branch],
-                        cwd=repo,
-                        timeout=90.0,
-                    )
+                logger.info("Found %d new commit(s) on %s; fast-forwarding...", behind_count, remote_ref)
+                rc_pull, _, pull_err = await _run_cmd(
+                    ["git", "pull", "--ff-only", self.remote, self.branch],
+                    cwd=repo,
+                    timeout=90.0,
+                )
                 if rc_pull != 0:
                     self.last_status = "pull_failed"
                     self.last_error = pull_err or "git pull --ff-only failed"
@@ -355,8 +433,70 @@ class ServerAutoUpdater:
                         return {"ok": False, "updated": False, "status": self.last_status, "error": self.last_error}
 
                 _, new_commit, _ = await _run_cmd(["git", "rev-parse", "HEAD"], cwd=repo, timeout=15.0)
+                _, subject_out, _ = await _run_cmd(["git", "log", "-1", "--pretty=%s", "HEAD"], cwd=repo, timeout=15.0)
+                _, files_out, _ = await _run_cmd(
+                    ["git", "diff", "--name-only", f"{old_commit}..{new_commit}"],
+                    cwd=repo,
+                    timeout=15.0,
+                )
+                changed_files = [f.strip() for f in files_out.splitlines() if f.strip()]
+                subject = (subject_out or f"Updated to {new_commit[:12]}").strip()
+                new_version = _extract_app_version(self.server_dir, fallback=new_commit[:12])
+
                 self.current_commit = new_commit or old_commit
                 self.last_update_at = time.time()
+                self.last_update_summary = subject
+                self.last_changed_files = changed_files
+
+                # Log update with commit hash, subject, and changed files + record same entry in audit log
+                logger.info(
+                    "Auto-update applied: commit=%s subject=%r files=%s",
+                    self.current_commit[:12],
+                    subject,
+                    changed_files,
+                )
+                print(
+                    f"[CUSTROLL AUTO-UPDATE] Applied {self.current_commit[:12]} (v{new_version}): "
+                    f"{subject} | files: {', '.join(changed_files) or '(none)'}",
+                    flush=True,
+                )
+                if self._on_audit_update is not None:
+                    try:
+                        self._on_audit_update(self.current_commit[:12], subject, changed_files, new_version)
+                    except Exception as exc:
+                        logger.warning("Failed to record auto-update in audit log: %s", exc)
+
+                # Persist restart-surviving device update notice so clients receive it after reconnect
+                self._save_update_notice(
+                    commit_short=self.current_commit[:12],
+                    version=new_version,
+                    summary=subject,
+                    changed_files=changed_files,
+                )
+
+                # Never restart while a command is in flight: wait for the command queue to drain
+                drained = True
+                if self._on_wait_for_drain is not None:
+                    drained = await self._on_wait_for_drain(self.drain_timeout_seconds)
+                    if not drained:
+                        self.last_status = "updated_waiting_drain"
+                        self.last_error = (
+                            f"Update {self.current_commit[:12]} pulled, but commands remained in flight "
+                            f"after {self.drain_timeout_seconds}s; deferring restart."
+                        )
+                        logger.warning("%s", self.last_error)
+                        return {
+                            "ok": True,
+                            "updated": True,
+                            "restarted": False,
+                            "status": self.last_status,
+                            "old_commit": old_commit[:12],
+                            "new_commit": self.current_commit[:12],
+                            "subject": subject,
+                            "changed_files": changed_files,
+                            "version": new_version,
+                        }
+
                 self.last_status = "updated_restarting"
 
                 notified = 0
@@ -370,24 +510,20 @@ class ServerAutoUpdater:
                     except Exception as exc:
                         logger.warning("Error notifying clients before restart: %s", exc)
 
-                logger.info(
-                    "Updated server from %s to %s (%d client(s) notified to reconnect). Restarting...",
-                    old_commit[:12],
-                    self.current_commit[:12],
-                    notified,
-                )
-
                 if trigger_restart:
-                    # Brief flush window so WebSocket close frames reach connected clients cleanly
                     await asyncio.sleep(0.25)
                     self._schedule_process_restart()
 
                 return {
                     "ok": True,
                     "updated": True,
+                    "restarted": bool(trigger_restart),
                     "status": self.last_status,
                     "old_commit": old_commit[:12],
                     "new_commit": self.current_commit[:12],
+                    "subject": subject,
+                    "changed_files": changed_files,
+                    "version": new_version,
                     "commits_applied": behind_count,
                     "clients_notified": notified,
                 }
@@ -396,7 +532,6 @@ class ServerAutoUpdater:
 
     async def _loop(self) -> None:
         await self._detect_repo_root()
-        # Short initial delay so startup finishes before the first remote git fetch
         initial_delay = min(15, self.interval_seconds)
         try:
             await asyncio.wait_for(self._stop_event.wait(), timeout=initial_delay)

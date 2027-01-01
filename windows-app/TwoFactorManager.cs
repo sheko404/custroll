@@ -179,12 +179,6 @@ public static class TwoFactorManager
     {
         BridgeConfig.SetTwoFactorEnabled(enabled);
 
-        var wsClient = ActiveWsClient;
-        if (wsClient != null)
-        {
-            await wsClient.SendTwoFactorSettingAsync(enabled);
-        }
-
         var devSecret = BridgeConfig.GetDeviceSecret();
         var httpBase = BridgeConfig.GetHttpBaseUrl();
         if (string.IsNullOrWhiteSpace(devSecret) || string.IsNullOrWhiteSpace(httpBase)) return true;

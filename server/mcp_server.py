@@ -738,7 +738,7 @@ async def get_notifications(
     limit: int = 50,
     device_id: str | None = None,
 ) -> str:
-    """Read recent/active Android notifications (e.g. OTP codes, messages) without pulling down the shade."""
+    """Read recent/active Android notifications (alerts, messages; OTP/verification codes are redacted for security) without pulling down the shade."""
     res = await hub.send_command(
         _owner(),
         "notifications",

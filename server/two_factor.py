@@ -444,6 +444,21 @@ class TwoFactorManager:
                 if not ch.future.done():
                     ch.future.set_result({"decision": "device_disconnected"})
 
+    def on_device_revoked(self, owner_code: str, device_id: str) -> None:
+        """Clean up 2FA rules, device flags, and in-flight challenges for a revoked device."""
+        if owner_code:
+            self._enabled_devices.pop(self._dev_key(owner_code, device_id), None)
+            prefix = f"{owner_code}::"
+            if not any(k.startswith(prefix) for k in self._enabled_devices):
+                self._enabled_codes.pop(owner_code, None)
+            self._rules.pop(owner_code, None)
+            self._save()
+        for ch in list(self._challenges.values()):
+            if ch.device_id == device_id or (owner_code and ch.owner_code == owner_code):
+                self._remove_challenge(ch)
+                if not ch.future.done():
+                    ch.future.set_result({"decision": "deny", "reason": "device_revoked"})
+
     def _remove_challenge(self, ch: PendingChallenge) -> None:
         self._challenges.pop(ch.challenge_id, None)
         if ch.request_key and self._challenges_by_request_key.get(ch.request_key) is ch:

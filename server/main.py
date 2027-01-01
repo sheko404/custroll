@@ -121,11 +121,20 @@ def _ws_client_ip(websocket: WebSocket) -> str:
 def require_device_credential(request: Request) -> dict[str, Any]:
     ip = _client_ip(request)
     if not check_rate_limit(ip):
-        raise HTTPException(status_code=429, detail="Too many invalid credential attempts. Try again in 1 minute.")
+        raise HTTPException(
+            status_code=429,
+            detail="Locked out: too many invalid credential attempts. Try again in 60s.",
+            headers={"Retry-After": "60", "X-Custroll-Lockout": "1"},
+        )
     raw = _extract_device_secret(request)
     lock_rem = get_code_lockout_remaining(raw)
     if lock_rem > 0:
-        raise HTTPException(status_code=429, detail=f"Credential temporarily locked due to failed attempts. Retry in {int(lock_rem)}s.")
+        retry_sec = max(1, int(lock_rem))
+        raise HTTPException(
+            status_code=429,
+            detail=f"Locked out due to repeated failed attempts. Retry in {retry_sec}s.",
+            headers={"Retry-After": str(retry_sec), "X-Custroll-Lockout": "1"},
+        )
     dev = code_store.verify_device_secret(raw)
     if not dev:
         record_failed_attempt(ip)
@@ -137,11 +146,20 @@ def require_device_credential(request: Request) -> dict[str, Any]:
 def require_code_only(request: Request) -> str:
     ip = _client_ip(request)
     if not check_rate_limit(ip):
-        raise HTTPException(status_code=429, detail="Too many invalid code attempts. Try again in 1 minute.")
+        raise HTTPException(
+            status_code=429,
+            detail="Too many invalid code attempts. Try again in 1 minute.",
+            headers={"Retry-After": "60", "X-Custroll-Lockout": "1"},
+        )
     raw = _extract_code(request)
     lock_rem = get_code_lockout_remaining(raw)
     if lock_rem > 0:
-        raise HTTPException(status_code=429, detail=f"Code temporarily locked due to repeated failures. Retry in {int(lock_rem)}s.")
+        retry_sec = max(1, int(lock_rem))
+        raise HTTPException(
+            status_code=429,
+            detail=f"Code temporarily locked due to repeated failures. Retry in {retry_sec}s.",
+            headers={"Retry-After": str(retry_sec), "X-Custroll-Lockout": "1"},
+        )
     valid = code_store.is_valid(raw)
     if not valid:
         record_failed_attempt(ip)
@@ -182,7 +200,7 @@ async def _enforce_2fa(request: Request, owner_code: str, device_id: str | None 
         try:
             resolved_dev = hub.resolve_device(owner_code=owner_code, device_id=None).device_id
         except Exception:
-            resolved_dev = "offline"
+            resolved_dev = code_store.get_device_id_for_code(owner_code) or "offline"
     client_ip = _client_ip(request)
     agent_name = _extract_agent_name(request)
     endpoint = f"{request.method} {request.url.path}"
@@ -211,8 +229,7 @@ async def _enforce_2fa(request: Request, owner_code: str, device_id: str | None 
             status_code=200,
         )
     except TwoFactorError as exc:
-        if exc.code == "2fa_denied":
-            record_code_failure(owner_code)
+        # 2FA denials and timeouts MUST NOT count toward per-code credential lockout.
         audit_log.append(
             owner_code=owner_code,
             device_id=resolved_dev,
@@ -236,7 +253,32 @@ async def require_code(request: Request) -> str:
 
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
-    server_updater.configure_callbacks(on_notify_clients=hub.notify_all_restarting)
+    legacy_warn = code_store.format_legacy_upgrade_warning()
+    if legacy_warn:
+        print(legacy_warn, flush=True)
+
+    def _audit_server_update(commit: str, subject: str, changed_files: list[str], version: str) -> None:
+        audit_log.append(
+            owner_code="SYSTEM",
+            device_id="server",
+            client_ip="127.0.0.1",
+            agent_name=f"auto-updater ({commit})",
+            endpoint=f"SYSTEM auto_update v{version}: {subject}",
+            two_factor_decision="server_updated",
+            status_code=200,
+            details={
+                "commit": commit,
+                "subject": subject,
+                "changed_files": changed_files,
+                "version": version,
+            },
+        )
+
+    server_updater.configure_callbacks(
+        on_notify_clients=hub.notify_all_restarting,
+        on_wait_for_drain=hub.wait_for_drain,
+        on_audit_update=_audit_server_update,
+    )
     server_updater.start()
     try:
         async with mcp.session_manager.run():
@@ -297,6 +339,7 @@ async def mcp_auth_middleware(request: Request, call_next):
                 content={"detail": "Invalid or missing 8-character pairing code for /mcp"},
             )
         mcp_dev = (request.query_params.get("device_id") or "").strip() or None
+        resolved_mcp_dev = mcp_dev or code_store.get_device_id_for_code(valid) or "mcp"
         mcp_agent = _extract_agent_name(request)
         mcp_endpoint = f"MCP {request.method} {request.url.path}"
         try:
@@ -316,7 +359,7 @@ async def mcp_auth_middleware(request: Request, call_next):
             request.state.two_factor_decision = decision
             audit_log.append(
                 owner_code=valid,
-                device_id=mcp_dev or "mcp",
+                device_id=resolved_mcp_dev,
                 client_ip=ip,
                 agent_name=mcp_agent,
                 endpoint=mcp_endpoint,
@@ -326,7 +369,7 @@ async def mcp_auth_middleware(request: Request, call_next):
         except TwoFactorError as exc:
             audit_log.append(
                 owner_code=valid,
-                device_id=mcp_dev or "mcp",
+                device_id=resolved_mcp_dev,
                 client_ip=ip,
                 agent_name=mcp_agent,
                 endpoint=mcp_endpoint,
@@ -384,7 +427,19 @@ async def ws_device(
 ):
     ip = _ws_client_ip(websocket)
     if not check_rate_limit(ip):
-        await websocket.close(code=4029, reason="Too many failed authentication attempts")
+        # Accept then send a structured lockout error + WS close code 4029 so clients
+        # can distinguish lockout from a bad credential (closing before accept yields HTTP 403).
+        await websocket.accept()
+        try:
+            await websocket.send_json({
+                "type": "auth_error",
+                "code": "locked_out",
+                "retry_after_seconds": 60,
+                "message": "Locked out: too many failed authentication attempts. Retry in 60s.",
+            })
+        except Exception:
+            pass
+        await websocket.close(code=4029, reason="Locked out: too many failed attempts")
         return
 
     dev_rec = None
@@ -396,7 +451,18 @@ async def ws_device(
         provided = header_dev or (header_auth[7:].strip() if header_auth.lower().startswith("bearer ") else "")
         lock_rem = get_code_lockout_remaining(provided)
         if lock_rem > 0:
-            await websocket.close(code=4029, reason="Credential temporarily locked")
+            retry_sec = max(1, int(lock_rem))
+            await websocket.accept()
+            try:
+                await websocket.send_json({
+                    "type": "auth_error",
+                    "code": "locked_out",
+                    "retry_after_seconds": retry_sec,
+                    "message": f"Locked out due to failed attempts. Retry in {retry_sec}s.",
+                })
+            except Exception:
+                pass
+            await websocket.close(code=4029, reason=f"Locked out ({retry_sec}s)")
             return
         dev_rec = code_store.verify_device_secret(provided)
         if not dev_rec:
@@ -417,6 +483,13 @@ async def ws_device(
         device_name=device_name or dev_rec.get("label") or bound_device_id,
         websocket=websocket,
     )
+    pending_update = server_updater.get_pending_update_notice(bound_device_id, current_version=APP_VERSION)
+    if pending_update is not None:
+        try:
+            await websocket.send_json(pending_update)
+            server_updater.mark_update_notice_delivered(bound_device_id)
+        except Exception:
+            pass
     try:
         while True:
             data = await websocket.receive_json()
@@ -460,6 +533,15 @@ async def api_pair_device(request: Request, req: PairDeviceReq | None = None):
     paired = code_store.pair_device(label=label, device_id=device_id)
     # Enable 2FA by default on newly paired devices
     two_factor_manager.set_enabled(paired["code"], True, device_id=paired["device_id"])
+    audit_log.append(
+        owner_code=paired["code"],
+        device_id=paired["device_id"],
+        client_ip=ip,
+        agent_name=paired["label"],
+        endpoint="POST /api/devices/pair",
+        two_factor_decision="device_paired",
+        status_code=200,
+    )
     return {
         "code": paired["code"],
         "device_secret": paired["device_secret"],
@@ -471,8 +553,75 @@ async def api_pair_device(request: Request, req: PairDeviceReq | None = None):
     }
 
 
+@app.delete("/api/devices/{device_id}")
+async def api_revoke_device(
+    device_id: str,
+    request: Request,
+    device: dict[str, Any] = Depends(require_device_credential),
+):
+    """
+    Revoke a paired device (device-credential only):
+    removes its device record, unbinds/revokes its code, kills its WS tickets,
+    and disconnects any active WebSocket session.
+    """
+    revoked = code_store.revoke_device(device_id)
+    if revoked is None:
+        raise HTTPException(status_code=404, detail=f"Device '{device_id}' not found")
+    revoked_owner = revoked["owner_code"]
+    two_factor_manager.on_device_revoked(revoked_owner, device_id)
+    if revoked_owner:
+        for dev in list(hub.list_devices(revoked_owner)):
+            if dev["device_id"] == device_id:
+                try:
+                    sess = hub.resolve_device(revoked_owner, device_id)
+                    await sess.websocket.close(code=4003, reason="Device revoked")
+                except Exception:
+                    pass
+    audit_log.append(
+        owner_code=revoked_owner or device["owner_code"],
+        device_id=device_id,
+        client_ip=_client_ip(request),
+        agent_name=device.get("label") or device["device_id"],
+        endpoint=f"DELETE /api/devices/{device_id}",
+        two_factor_decision="device_unpaired",
+        status_code=200,
+    )
+    return {
+        "ok": True,
+        "revoked": True,
+        "device_id": device_id,
+        "code_revoked": revoked["code_revoked"],
+        "tickets_killed": revoked["tickets_killed"],
+    }
+
+
+@app.post("/api/pairing/rotate")
+async def api_rotate_pairing_secret(
+    request: Request,
+    device: dict[str, Any] = Depends(require_device_credential),
+):
+    """Rotate the server pairing secret (device-credential only) and immediately invalidate the old one."""
+    new_secret = code_store.rotate_pairing_secret()
+    audit_log.append(
+        owner_code=device["owner_code"],
+        device_id=device["device_id"],
+        client_ip=_client_ip(request),
+        agent_name=device.get("label") or device["device_id"],
+        endpoint="POST /api/pairing/rotate",
+        two_factor_decision="pairing_secret_rotated",
+        status_code=200,
+    )
+    return {
+        "ok": True,
+        "pairing_secret": new_secret,
+        "previous_invalidated": True,
+        "codes_file": str(code_store.path.resolve()),
+    }
+
+
 @app.post("/api/codes/new")
 async def api_new_code(
+    request: Request,
     req: NewCodeReq | None = None,
     device: dict[str, Any] = Depends(require_device_credential),
 ):
@@ -487,6 +636,15 @@ async def api_new_code(
                 await sess.websocket.close(code=4002, reason="Code rotated")
             except Exception:
                 pass
+    audit_log.append(
+        owner_code=new_code,
+        device_id=device["device_id"],
+        client_ip=_client_ip(request),
+        agent_name=device.get("label") or device["device_id"],
+        endpoint="POST /api/codes/new",
+        two_factor_decision="code_rotated",
+        status_code=200,
+    )
     return {
         "code": new_code,
         "device_id": device["device_id"],
@@ -498,7 +656,10 @@ async def api_new_code(
 
 
 @app.post("/api/codes/rotate")
-async def api_rotate_code(device: dict[str, Any] = Depends(require_device_credential)):
+async def api_rotate_code(
+    request: Request,
+    device: dict[str, Any] = Depends(require_device_credential),
+):
     """Create a brand-new 8-char agent code and revoke the old one (requires device credential)."""
     old_code, new_code = code_store.mint_code_for_device(device["device_id"])
     two_factor_manager.on_code_rotated(old_code, new_code)
@@ -508,6 +669,15 @@ async def api_rotate_code(device: dict[str, Any] = Depends(require_device_creden
             await sess.websocket.close(code=4002, reason="Code rotated")
         except Exception:
             pass
+    audit_log.append(
+        owner_code=new_code,
+        device_id=device["device_id"],
+        client_ip=_client_ip(request),
+        agent_name=device.get("label") or device["device_id"],
+        endpoint="POST /api/codes/rotate",
+        two_factor_decision="code_rotated",
+        status_code=200,
+    )
     return {"old_code": old_code, "code": new_code, "revoked": True}
 
 
@@ -612,8 +782,8 @@ async def api_get_audit_log(
     limit: int = Query(default=50, ge=1, le=200),
     device: dict[str, Any] = Depends(require_device_credential),
 ):
-    """Return the last N append-only control audit entries for this paired device (device-only)."""
-    entries = audit_log.read_recent(device["owner_code"], limit=limit)
+    """Return the last N append-only control audit entries for this paired device (device-only, keyed by device_id)."""
+    entries = await audit_log.read_recent_async(device_id=device["device_id"], limit=limit)
     return {"ok": True, "count": len(entries), "entries": entries}
 
 
@@ -704,7 +874,7 @@ async def api_version(request: Request):
         data.setdefault("apk_url", gh_apk_url)
         return data
     return {
-        "version_code": 17,
+        "version_code": 18,
         "version_name": APP_VERSION,
         "apk_url": gh_apk_url,
         "notes": "Custroll for Android — updates are delivered via GitHub Releases.",
@@ -793,7 +963,7 @@ Open: {base}/control (enter your 8-character code in the page input — never pa
 - `GET {base}/api/state` (or `/api/foreground`) — foreground package, window stack, `keyguard_locked`, `ime_up`, rotation, `screen_hash`, `app_hash`, `tree_generation`
 - `GET {base}/api/packages?q=termux` — check installed packages without launching them
 - `GET {base}/api/device_info` — battery %, charging, network type, volumes, ringer mode, screen_on, keyguard, rotation, listener status
-- `GET {base}/api/notifications?package=&q=&since_ms=0&limit=50` — recent/active Android notifications (OTPs, messages) without pulling down the shade
+- `GET {base}/api/notifications?package=&q=&since_ms=0&limit=50` — recent/active Android notifications (alerts, messages; OTP/verification codes are automatically redacted as `[OTP_REDACTED]` for security) without pulling down the shade
 - `GET {base}/api/toasts?package=&q=&since_ms=0&limit=50` — recent transient Android toasts
 - `GET {base}/api/screenshot?raw=true&format=webp&grid=true` — fallback pixels when no accessibility items are visible; **by default (`grid=true`) overlays a labeled raw-pixel coordinate grid** so you can read exact `(x, y)` coordinates directly off the image without guessing or scaling! Pass `grid=false` for an unannotated image. Supports `&scale=0.5`, `&region=0,0,1080,600`, and returns `scale_x` / `scale_y` (and `X-Scale-X` / `X-Scale-Y` headers when `raw=true`). Any write action also accepts `"thumbnail": true` for an inline scaled thumbnail (with a red tap-marker crosshair on `/api/tap`).
 

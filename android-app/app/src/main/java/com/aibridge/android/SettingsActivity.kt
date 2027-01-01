@@ -32,6 +32,7 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var manageApprovalsBtn: MaterialButton
     private lateinit var clearApprovalsBtn: MaterialButton
     private lateinit var viewAuditLogBtn: MaterialButton
+    private lateinit var forgetDeviceBtn: MaterialButton
     private lateinit var currentVersionText: TextView
     private lateinit var checkUpdatesBtn: MaterialButton
     private lateinit var settingsUpdateBannerBtn: MaterialButton
@@ -64,6 +65,7 @@ class SettingsActivity : AppCompatActivity() {
         manageApprovalsBtn = findViewById(R.id.manageApprovalsBtn)
         clearApprovalsBtn = findViewById(R.id.clearApprovalsBtn)
         viewAuditLogBtn = findViewById(R.id.viewAuditLogBtn)
+        forgetDeviceBtn = findViewById(R.id.forgetDeviceBtn)
         currentVersionText = findViewById(R.id.currentVersionText)
         checkUpdatesBtn = findViewById(R.id.checkUpdatesBtn)
         settingsUpdateBannerBtn = findViewById(R.id.settingsUpdateBannerBtn)
@@ -126,6 +128,10 @@ class SettingsActivity : AppCompatActivity() {
 
         viewAuditLogBtn.setOnClickListener {
             showAuditLogDialog()
+        }
+
+        forgetDeviceBtn.setOnClickListener {
+            confirmAndForgetDevice()
         }
 
         clearApprovalsBtn.setOnClickListener {
@@ -246,6 +252,62 @@ class SettingsActivity : AppCompatActivity() {
                     .show()
             }
         }
+    }
+
+    private fun confirmAndForgetDevice() {
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Forget This Device")
+            .setMessage("Are you sure you want to forget this device? This revokes its credential on the server, unbinds its agent code, and disconnects it.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Forget") { _, _ ->
+                forgetDeviceBtn.isEnabled = false
+                val httpBase = BridgeConfig.getHttpBaseUrl(this)
+                val devSecret = BridgeConfig.getDeviceSecret(this)
+                val devId = BridgeConfig.getDeviceId(this)
+                bgExecutor.execute {
+                    var serverRevoked = false
+                    if (httpBase.isNotBlank() && devSecret.isNotBlank() && devId.isNotBlank()) {
+                        try {
+                            val encodedId = java.net.URLEncoder.encode(devId, "UTF-8")
+                            val req = Request.Builder()
+                                .url("$httpBase/api/devices/$encodedId")
+                                .header("Authorization", "Bearer $devSecret")
+                                .header("X-Custroll-Device-Secret", devSecret)
+                                .delete()
+                                .build()
+                            httpClient.newCall(req).execute().use { resp ->
+                                serverRevoked = resp.isSuccessful || resp.code == 404
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+                    runOnUiThread {
+                        if (BridgeConfig.isBridgeRunning) {
+                            val stopIntent = Intent(this, BridgeForegroundService::class.java).apply {
+                                action = BridgeForegroundService.ACTION_STOP
+                            }
+                            startService(stopIntent)
+                        }
+                        BridgeConfig.clearDeviceCredentials(this)
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        forgetDeviceBtn.isEnabled = true
+                        pairingSecretInput.setText("")
+                        manageApprovalsBtn.visibility = View.GONE
+                        clearApprovalsBtn.visibility = View.GONE
+                        val msg = if (serverRevoked) {
+                            "This device has been revoked on the server and forgotten locally."
+                        } else {
+                            "Local device credentials were cleared. If the server was unreachable, revoke this device once it is back online."
+                        }
+                        MaterialAlertDialogBuilder(this)
+                            .setTitle("Device Forgotten")
+                            .setMessage(msg)
+                            .setPositiveButton("OK", null)
+                            .show()
+                    }
+                }
+            }
+            .show()
     }
 
     private fun showAuditLogDialog() {

@@ -186,6 +186,16 @@
                         android:layout_marginTop="10dp"
                         android:text="Activity Audit Log"
                         app:cornerRadius="24dp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/forgetDeviceBtn"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="48dp"
+                        android:layout_marginTop="10dp"
+                        android:text="Forget This Device"
+                        android:textColor="#DC2626"
+                        app:cornerRadius="24dp" />
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 

@@ -26,6 +26,8 @@ public sealed class MainForm : Form
     private readonly Button _pending2faBannerBtn;
     private readonly Panel _agentActiveBannerWrap;
     private readonly Button _agentActiveBannerBtn;
+    private readonly Panel _hotkeyErrorBannerWrap;
+    private readonly Button _hotkeyErrorBannerBtn;
     private readonly Button _updateBannerBtn;
     private readonly Panel _updateBannerWrap;
     private readonly Button _connectBtn;
@@ -152,6 +154,23 @@ public sealed class MainForm : Form
         _agentActiveBannerBtn.FlatAppearance.BorderSize = 0;
         _agentActiveBannerBtn.Click += (_, _) => EmergencyDisconnect();
         _agentActiveBannerWrap.Controls.Add(_agentActiveBannerBtn);
+
+        // Hotkey registration failure warning banner (visible if RegisterHotKey fails)
+        _hotkeyErrorBannerWrap = new Panel { Dock = DockStyle.Top, Height = 44, Padding = new Padding(0, 6, 0, 2), Visible = false };
+        _hotkeyErrorBannerBtn = new Button
+        {
+            Text = "Emergency stop hotkey could not be registered — Click to change in Settings",
+            AccessibleName = "Hotkey Registration Warning",
+            Dock = DockStyle.Fill,
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Color.FromArgb(180, 83, 9),
+            ForeColor = Color.White,
+            Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+            Cursor = Cursors.Hand
+        };
+        _hotkeyErrorBannerBtn.FlatAppearance.BorderSize = 0;
+        _hotkeyErrorBannerBtn.Click += (_, _) => OpenSettingsDialog();
+        _hotkeyErrorBannerWrap.Controls.Add(_hotkeyErrorBannerBtn);
 
         // Update available banner (hidden unless a background check discovers a newer version; manual check lives in Settings)
         _updateBannerWrap = new Panel { Dock = DockStyle.Top, Height = 44, Padding = new Padding(0, 6, 0, 4), Visible = false };
@@ -287,6 +306,7 @@ public sealed class MainForm : Form
         root.Controls.Add(_runInBgWrap);
         root.Controls.Add(connectWrap);
         root.Controls.Add(_updateBannerWrap);
+        root.Controls.Add(_hotkeyErrorBannerWrap);
         root.Controls.Add(_agentActiveBannerWrap);
         root.Controls.Add(_pending2faBannerWrap);
         root.Controls.Add(header);
@@ -373,6 +393,22 @@ public sealed class MainForm : Form
             }
         };
 
+        BridgeConfig.OnServerUpdated = (version, summary) =>
+        {
+            if (IsHandleCreated && !IsDisposed)
+            {
+                BeginInvoke(() =>
+                {
+                    _lastBalloonAction = TrayBalloonAction.None;
+                    var title = string.IsNullOrWhiteSpace(version)
+                        ? "Custroll Server Updated"
+                        : $"Custroll Server Updated (v{version})";
+                    var body = string.IsNullOrWhiteSpace(summary) ? "Server update applied." : summary;
+                    _trayIcon.ShowBalloonTip(10000, title, body, ToolTipIcon.Info);
+                });
+            }
+        };
+
         // Periodic background update check every 2 minutes (works whether connected, disconnected, or in tray)
         _bgUpdateTimer = new System.Windows.Forms.Timer { Interval = 2 * 60 * 1000 };
         _bgUpdateTimer.Tick += async (_, _) => await CheckForUpdatesSilentlyAsync();
@@ -451,7 +487,14 @@ public sealed class MainForm : Form
                 serverChanged = true;
                 if (BridgeConfig.IsBridgeRunning)
                     _wsClient.Stop();
-            });
+            },
+            onDeviceForgotten: () =>
+            {
+                if (BridgeConfig.IsBridgeRunning)
+                    _wsClient.Stop();
+                _promptBox.Text = "This device has been forgotten. Enter your Server Pairing Secret in Settings to pair again.";
+            },
+            onTryRegisterHotkey: spec => RegisterGlobalStopHotkey(spec));
         dlg.ShowDialog(this);
         if (serverChanged)
         {
@@ -462,6 +505,7 @@ public sealed class MainForm : Form
                 _ = RequestNewCodeAsync();
         }
         RegisterGlobalStopHotkey();
+        RefreshUi();
     }
 
     private void EmergencyDisconnect()
@@ -477,17 +521,33 @@ public sealed class MainForm : Form
         RefreshUi();
     }
 
-    private void RegisterGlobalStopHotkey()
+    private (bool Ok, string Error) RegisterGlobalStopHotkey(string? overrideSpec = null)
     {
-        if (!IsHandleCreated || IsDisposed) return;
+        if (!IsHandleCreated || IsDisposed) return (false, "Window handle is not ready.");
         UnregisterGlobalStopHotkey();
-        var spec = BridgeConfig.GetStopHotkey();
-        if (BridgeConfig.TryParseHotkey(spec, out uint mods, out uint vk))
+        var spec = string.IsNullOrWhiteSpace(overrideSpec) ? BridgeConfig.GetStopHotkey() : overrideSpec.Trim();
+        if (!BridgeConfig.TryParseHotkey(spec, out uint mods, out uint vk))
         {
-            _hotkeyRegistered = NativeWin32.RegisterHotKey(Handle, StopHotkeyId, mods, vk);
-            if (_hotkeyRegistered)
-                BridgeConfig.Log($"Global emergency stop hotkey registered: {spec}");
+            var msg = $"Invalid emergency stop hotkey '{spec}'. Choose a combo with Ctrl, Alt, or Shift in Settings.";
+            BridgeConfig.HotkeyRegistrationError = msg;
+            BridgeConfig.Log(msg);
+            RefreshUi();
+            return (false, msg);
         }
+        _hotkeyRegistered = NativeWin32.RegisterHotKey(Handle, StopHotkeyId, mods, vk);
+        if (_hotkeyRegistered)
+        {
+            BridgeConfig.HotkeyRegistrationError = "";
+            BridgeConfig.Log($"Global emergency stop hotkey registered: {spec}");
+            RefreshUi();
+            return (true, "");
+        }
+        int errCode = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+        var failMsg = $"Could not register stop hotkey '{spec}' (Win32 error {errCode}; likely used by another app). Change it in Settings.";
+        BridgeConfig.HotkeyRegistrationError = failMsg;
+        BridgeConfig.Log(failMsg);
+        RefreshUi();
+        return (false, failMsg);
     }
 
     private void UnregisterGlobalStopHotkey()
@@ -846,6 +906,16 @@ public sealed class MainForm : Form
                     ? Color.FromArgb(250, 204, 21)
                     : Color.FromArgb(148, 163, 184);
 
+        if (!string.IsNullOrWhiteSpace(BridgeConfig.HotkeyRegistrationError))
+        {
+            _hotkeyErrorBannerBtn.Text = BridgeConfig.HotkeyRegistrationError;
+            _hotkeyErrorBannerWrap.Visible = true;
+        }
+        else
+        {
+            _hotkeyErrorBannerWrap.Visible = false;
+        }
+
         if (controlling)
         {
             var hotkey = BridgeConfig.GetStopHotkey();
@@ -876,6 +946,7 @@ public sealed class MainForm : Form
         CallManager.OnIncomingCallAlert = null;
         TwoFactorManager.OnTwoFactorRequest = null;
         TwoFactorManager.OnTwoFactorCancelled = null;
+        BridgeConfig.OnServerUpdated = null;
         BridgeConfig.RemoveListener(_uiListener);
         _wsClient.Dispose();
         _controller.Dispose();

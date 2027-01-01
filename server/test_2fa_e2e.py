@@ -66,7 +66,6 @@ class MockDevice:
             "type": "hello",
             "device_name": self.device_name,
             "platform": self.platform,
-            "two_factor_enabled": self.two_factor_enabled,
             "android_version": "Windows 10.26100" if self.platform == "windows" else "14",
             "screen_width": 1920 if self.platform == "windows" else 1080,
             "screen_height": 1080 if self.platform == "windows" else 2400,
@@ -74,11 +73,15 @@ class MockDevice:
         self.task = asyncio.create_task(self._loop())
         await asyncio.sleep(0.1)
 
-    async def set_2fa_ws(self, enabled: bool):
+    async def set_2fa_rest(self, enabled: bool):
         self.two_factor_enabled = enabled
-        assert self.ws is not None
-        await self.ws.send(json.dumps({"type": "set_2fa", "enabled": enabled}))
-        await asyncio.sleep(0.05)
+        async with httpx.AsyncClient(base_url=BASE_URL) as hc:
+            r = await hc.post(
+                "/api/2fa/settings",
+                headers={"Authorization": f"Bearer {self.device_secret}"},
+                json={"enabled": enabled},
+            )
+            assert r.status_code == 200 and r.json()["enabled"] is enabled, f"set_2fa REST failed: {r.status_code} {r.text}"
 
     async def _loop(self):
         assert self.ws is not None
@@ -214,20 +217,40 @@ async def main():
                 json=body,
             )
             assert resp.status_code == 401, f"Agent code MUST NOT access {method} {path}, got {resp.status_code}"
-        # Trigger remaining failures to verify per-code lockout (HTTP 429)
+        # Trigger remaining failures to verify per-code lockout (HTTP 429) AND distinguishable WS 4029 lockout frame
         locked = False
         for _ in range(5):
             r_lk = await client.post("/api/codes/rotate", headers={"Authorization": f"Bearer {probe_code}"}, json={})
             if r_lk.status_code == 429:
+                assert r_lk.headers.get("retry-after"), "429 must include Retry-After header"
                 locked = True
                 break
         assert locked, "Expected per-code lockout (HTTP 429) after repeated failures!"
-        print("[PASS] 0. Agent code rejected on /ws/device, /api/2fa/*, /api/codes/*, query-strings rejected, and per-code lockout verified")
+
+        # Also verify locked-out WS connection receives auth_error(locked_out) + WS close code 4029 (not HTTP 403)
+        ws_lockout_seen = False
+        async with websockets.connect(
+            f"{WS_URL}/ws/device?device_name=LockedProbe",
+            additional_headers={"Authorization": f"Bearer {probe_code}"},
+        ) as lk_ws:
+            frame = json.loads(await lk_ws.recv())
+            assert frame.get("type") == "auth_error" and frame.get("code") == "locked_out", frame
+            assert int(frame.get("retry_after_seconds", 0)) > 0, frame
+            try:
+                await lk_ws.recv()
+            except websockets.exceptions.ConnectionClosed as cc:
+                assert cc.code == 4029, f"Expected WS close code 4029, got {cc.code}"
+                ws_lockout_seen = True
+        assert ws_lockout_seen, "Expected distinguishable WS lockout frame + close code 4029"
+        print("[PASS] 0. Agent code rejected, query-strings rejected, HTTP 429 Retry-After + WS 4029 lockout frame verified")
 
         win_dev = MockDevice(win_code, win_secret, "win-e2e-01", "Workstation-Win", "windows", two_factor_enabled=False)
         and_dev = MockDevice(and_code, and_secret, "android-e2e-01", "Pixel-Android", "android", two_factor_enabled=False)
         await win_dev.connect()
         await and_dev.connect()
+        # Turn 2FA off initially via device-credential REST (since pairing enables 2FA by default)
+        await win_dev.set_2fa_rest(False)
+        await and_dev.set_2fa_rest(False)
 
         try:
             # 1. With 2FA OFF, requests succeed immediately without notification
@@ -236,15 +259,16 @@ async def main():
             assert len(win_dev.received_2fa) == 0, "Should not prompt when 2FA is disabled"
             print("[PASS] 1. 2FA disabled passes immediately with zero notifications")
 
-            # 2. Enable 2FA on Windows via WS & on Android via HTTP /api/2fa/settings (using device_secret!)
-            await win_dev.set_2fa_ws(True)
-            rs = await client.post(
-                "/api/2fa/settings",
-                headers={"Authorization": f"Bearer {and_secret}"},
-                json={"enabled": True},
-            )
-            assert rs.status_code == 200 and rs.json()["enabled"] is True, rs.text
-            print("[PASS] 2. 2FA enabled on Windows (WS) and Android (HTTP with device_secret)")
+            # 2. Enable 2FA on Windows & Android strictly via HTTP /api/2fa/settings (device_secret)
+            await win_dev.set_2fa_rest(True)
+            await and_dev.set_2fa_rest(True)
+            # Prove WS hello two_factor_enabled and set_2fa are IGNORED and cannot toggle 2FA off!
+            await win_dev.ws.send(json.dumps({"type": "hello", "device_name": "Workstation-Win", "two_factor_enabled": False}))
+            await win_dev.ws.send(json.dumps({"type": "set_2fa", "enabled": False}))
+            await asyncio.sleep(0.1)
+            r_chk_2fa = await client.get("/api/2fa/settings", headers={"Authorization": f"Bearer {win_secret}"})
+            assert r_chk_2fa.status_code == 200 and r_chk_2fa.json()["enabled"] is True, "WS set_2fa/hello MUST NOT mutate 2FA state!"
+            print("[PASS] 2. 2FA controlled strictly via device-credential REST (WS set_2fa / hello ignored)")
 
             # 2b. Prove an agent holding the code CANNOT answer its own pending 2FA challenge!
             win_dev.ignore_next_2fa = True
@@ -311,13 +335,15 @@ async def main():
             print(f"[PASS] 3. Windows immediate notification ({dt*1000:.0f}ms, agent='{notif['agent_name']}') + allow_once")
 
             # 4. Second request from same IP after allow_once -> MUST prompt again -> deny!
-            win_dev.next_decision = {"decision": "deny"}
-            r2 = await client.get(
-                "/api/about",
-                headers={"Authorization": f"Bearer {win_code}", "X-Forwarded-For": "8.8.8.8"},
-            )
-            assert r2.status_code == 403 and "2fa_denied" in r2.text
-            print("[PASS] 4. After allow_once, next request prompted again and Deny returned HTTP 403")
+            #    Also verify 11 consecutive 2FA denials do NOT trigger per-code lockout (HTTP 429).
+            for _ in range(11):
+                win_dev.next_decision = {"decision": "deny"}
+                r2 = await client.get(
+                    "/api/about",
+                    headers={"Authorization": f"Bearer {win_code}", "X-Forwarded-For": "8.8.8.8"},
+                )
+                assert r2.status_code == 403 and "2fa_denied" in r2.text, f"Expected 403 2fa_denied (never 429 lockout), got {r2.status_code}: {r2.text}"
+            print("[PASS] 4. After allow_once, 11 consecutive 2FA denials returned 403 without triggering code lockout")
 
             # 5. Android allow_for with HTTP fallback (using device_secret) + remaining-time headers
             and_dev.next_decision = {"decision": "allow_for", "duration_value": 2, "duration_unit": "seconds", "use_http": True}
@@ -380,7 +406,12 @@ async def main():
             assert r_clr.status_code == 200 and r_clr.json()["cleared"] == 1
             print("[PASS] 6. Allow always expiry + single-rule revocation + /control + /mcp/ verified")
 
-            # 7. Device-secret code rotation preserves 2FA setting
+            # 7. Device-secret code rotation preserves 2FA setting AND audit trail history (keyed by device_id)
+            r_aud_before = await client.get("/api/audit?limit=50", headers={"Authorization": f"Bearer {win_secret}"})
+            assert r_aud_before.status_code == 200
+            count_before_rot = len(r_aud_before.json()["entries"])
+            assert count_before_rot >= 2, f"Expected audit history before rotation, got {count_before_rot}"
+
             r_rot = await client.post(
                 "/api/codes/rotate",
                 headers={"Authorization": f"Bearer {win_secret}"},
@@ -392,7 +423,12 @@ async def main():
                 headers={"Authorization": f"Bearer {win_secret}"},
             )
             assert r_set_check.status_code == 200 and r_set_check.json()["enabled"] is True
-            print("[PASS] 7. Device-credential code rotation preserves 2FA setting")
+            r_aud_after = await client.get("/api/audit?limit=50", headers={"Authorization": f"Bearer {win_secret}"})
+            assert r_aud_after.status_code == 200
+            after_entries = r_aud_after.json()["entries"]
+            assert len(after_entries) > count_before_rot, "Code rotation MUST NOT orphan audit history!"
+            assert any(e["two_factor_decision"] == "code_rotated" for e in after_entries), after_entries[:5]
+            print("[PASS] 7. Code rotation preserves 2FA setting, keeps audit history via device_id, and logs code_rotated")
 
             # 7b. Audit trail endpoint: rejects agent code (401), returns recorded actions for device_secret
             assert (await client.get("/api/audit", headers={"Authorization": f"Bearer {and_code}"})).status_code == 401
@@ -401,6 +437,30 @@ async def main():
             aud_entries = r_aud.json()["entries"]
             assert len(aud_entries) >= 2 and aud_entries[0]["endpoint"] and aud_entries[0]["two_factor_decision"], aud_entries
             print(f"[PASS] 7b. Audit trail recorded {len(aud_entries)} entries and rejected agent code")
+
+            # 7c. Pairing secret rotation + device revocation (DELETE /api/devices/{device_id})
+            assert (await client.post("/api/pairing/rotate", headers={"Authorization": f"Bearer {and_code}"})).status_code == 401
+            r_pair_rot = await client.post("/api/pairing/rotate", headers={"Authorization": f"Bearer {and_secret}"})
+            assert r_pair_rot.status_code == 200 and r_pair_rot.json()["previous_invalidated"] is True, r_pair_rot.text
+            rotated_pairing_secret = r_pair_rot.json()["pairing_secret"]
+            assert (await client.post("/api/devices/pair", headers={"X-Custroll-Pairing-Secret": PAIRING_SECRET}, json={"label": "old-pair"})).status_code == 401
+            r_new_pair = await client.post(
+                "/api/devices/pair",
+                headers={"X-Custroll-Pairing-Secret": rotated_pairing_secret},
+                json={"label": "ephemeral-revoke", "device_id": "dev-ephemeral-01"},
+            )
+            assert r_new_pair.status_code == 200, r_new_pair.text
+            eph_secret = r_new_pair.json()["device_secret"]
+            eph_code = r_new_pair.json()["code"]
+            eph_ticket = (await client.post("/api/ws/ticket", headers={"Authorization": f"Bearer {eph_secret}"})).json()["ticket"]
+            # Agent code cannot revoke device
+            assert (await client.delete("/api/devices/dev-ephemeral-01", headers={"Authorization": f"Bearer {eph_code}"})).status_code == 401
+            # Device credential revokes device -> kills secret, code, and WS ticket
+            r_del = await client.delete("/api/devices/dev-ephemeral-01", headers={"Authorization": f"Bearer {eph_secret}"})
+            assert r_del.status_code == 200 and r_del.json()["tickets_killed"] == 1, r_del.text
+            assert (await client.get("/api/2fa/settings", headers={"Authorization": f"Bearer {eph_secret}"})).status_code == 401
+            assert (await client.get("/api/devices", headers={"Authorization": f"Bearer {eph_code}"})).status_code == 401
+            print("[PASS] 7c. POST /api/pairing/rotate & DELETE /api/devices/{device_id} verified")
 
             # 8. Offline device with 2FA enabled -> HTTP 403 (2fa_device_offline)
             await and_dev.close()

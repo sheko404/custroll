@@ -27,7 +27,7 @@ public static class NotificationStore
     private static readonly Regex OtpDigitsRegex = new(
         @"\b\d{4,8}\b|\b\d{3}[\s-]\d{3}\b",
         RegexOptions.Compiled);
-    private static readonly string[] AuthAppPackages = { "authenticator", "authy", "duo", "aegis", "andotp", "okta" };
+    private static readonly string[] AuthAppPackages = { "authenticator", "authy", "duomobile", "duosecurity", "aegis", "andotp", "okta" };
 
     public static bool IsOtpLike(string? packageName, string? text)
     {

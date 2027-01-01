@@ -16,6 +16,8 @@ Custroll runs in three parts:
 
 No private third-party server is hardcoded anywhere in Custroll. You host your own server, enter its URL in the app, and receive app updates directly from GitHub Releases.
 
+> **Upgrading from v3.x?** See [MIGRATION.md](MIGRATION.md) for the quick 3-step guide (set `CUSTROLL_PAIRING_SECRET`, enter it in Settings, done). Legacy 8-character codes continue working for REST during the transition.
+
 ---
 
 ## Complete Feature Reference
@@ -80,7 +82,7 @@ No private third-party server is hardcoded anywhere in Custroll. You host your o
 - **Zero persistent file storage on server**: Relayed files live briefly in an owner-isolated temporary cache, are deleted immediately upon delivery, and auto-expire after 5 minutes if never fetched.
 
 ### 8. Notifications, Toasts, and Device Telemetry
-- **Read notifications without pulling the shade**: `GET /api/notifications` returns recent and active notifications (useful for OTP codes, download completions, or incoming messages), filterable by `package`, keyword `q`, `since_ms`, and `limit`.
+- **Read notifications without pulling the shade**: `GET /api/notifications` returns recent and active notifications (useful for download completions, alerts, or incoming messages; OTP/verification codes and authenticator notifications are automatically redacted as `[OTP_REDACTED]` for security), filterable by `package`, keyword `q`, `since_ms`, and `limit`.
 - **Capture transient toasts**: `GET /api/toasts` reads recent toast messages that would otherwise disappear in seconds.
 - **Live device telemetry**: `GET /api/device_info`, `GET /api/about`, `GET /api/state`, and `GET /api/packages` report battery percentage, charging status, network type, audio volumes, ringer mode, screen-on/keyguard state, screen dimensions, DPI, rotation, installed apps, and supported capabilities.
 
@@ -102,8 +104,9 @@ No private third-party server is hardcoded anywhere in Custroll. You host your o
   - **Run in Background** system tray mode with tray context menu (`Open Window`, `Settings`, `Disconnect`, `Exit`) and balloon notifications for 2FA alerts, incoming calls, and app updates.
   - Built-in safe self-replacing updater that verifies the Windows PE (`MZ`) header, closes cleanly, swaps the executable, and relaunches automatically.
 - **Direct GitHub Releases Auto-Updater (Apps)**: Both Android and Windows check for and download updates directly from GitHub Releases (both silently in the background and manually via **Check for Updates** inside Settings).
-- **Opt-In Signed Server Self-Updates and Client Reconnection**:
-  - Automatic server self-updates are **off by default** (`AUTO_UPDATE_ENABLED=0`) for security. Operators who opt in (`AUTO_UPDATE_ENABLED=1`) get cryptographic tag verification (`git verify-tag`, `AUTO_UPDATE_REQUIRE_SIGNED_TAG=1`) by default, `py_compile` syntax validation with automatic rollback, and automatic `server_restarting` + close-code `1012` signaling so connected Android and Windows clients reconnect within 1–2 seconds.
+- **Automatic Server Self-Updates from `origin/main` and Client Reconnection**:
+  - Enabled by default (`AUTO_UPDATE_ENABLED=1`; turn off anytime with the one-line switch `AUTO_UPDATE_ENABLED=0` in `server/.env`).
+  - Fast-forwards cleanly from `origin/main`, refuses to run on a dirty tracked working tree with a clear explanation, validates Python files with `py_compile` (rolling back on syntax or dependency errors), waits for all in-flight commands to drain before restarting, logs the commit hash, subject, and changed files (and records the same entry in the audit log), and notifies both Android and Windows devices with the new version and a one-line summary (persisted across restarts so it is never missed).
   - Live auto-update status is exposed in `GET /health` and `GET /api/server/update/status`, and local administrators can trigger an immediate check via `POST http://127.0.0.1:8765/api/server/update/check`.
 
 ---

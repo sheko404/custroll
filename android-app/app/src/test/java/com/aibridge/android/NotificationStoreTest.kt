@@ -57,6 +57,30 @@ class NotificationStoreTest {
         assertEquals(NotificationStore.OTP_PLACEHOLDER, otpRec!!.text)
         assertEquals(0, NotificationStore.queryNotifications(query = "482910").size)
 
+        // Duolingo ("com.duolingo") MUST NOT be falsely matched by Duo Mobile authenticator rule
+        val duoLingoRec = NotificationStore.recordNotification(
+            packageName = "com.duolingo",
+            title = "Duolingo",
+            text = "Keep your 1000 day streak alive!",
+            timestampMs = 6600L,
+            source = "notification_listener",
+            key = "k_duolingo"
+        )
+        assertNotNull(duoLingoRec)
+        assertEquals("Keep your 1000 day streak alive!", duoLingoRec!!.text)
+
+        // Real Duo Mobile ("com.duosecurity.duomobile") with digits MUST be redacted
+        val duoSecRec = NotificationStore.recordNotification(
+            packageName = "com.duosecurity.duomobile",
+            title = "Duo Mobile",
+            text = "123456",
+            timestampMs = 6700L,
+            source = "notification_listener",
+            key = "k_duosec"
+        )
+        assertNotNull(duoSecRec)
+        assertEquals(NotificationStore.OTP_PLACEHOLDER, duoSecRec!!.text)
+
         NotificationStore.recordNotification(
             packageName = "com.bank.app",
             title = "Alert",
@@ -66,7 +90,7 @@ class NotificationStoreTest {
             key = "k2"
         )
 
-        assertEquals(3, NotificationStore.queryNotifications().size)
+        assertEquals(5, NotificationStore.queryNotifications().size)
         val wa = NotificationStore.queryNotifications(pkgFilter = "whatsapp", query = "Meeting")
         assertEquals(1, wa.size)
         assertEquals("Alice", wa[0].title)

@@ -70,10 +70,14 @@ class CodeStore:
         self._devices: dict[str, dict[str, Any]] = {}  # device_id -> {owner_code, secret_hash, label, created_at}
         self._ws_tickets: dict[str, dict[str, Any]] = {}  # ticket -> {device_id, owner_code, label, expires_at}
         self._pairing_secret: str = ""
+        self._pairing_env_seed: str = ""
+        self.pairing_secret_auto_generated: bool = False
+        self.loaded_from_existing_file: bool = False
         self._load()
 
     def _load(self) -> None:
         if self.path.exists():
+            self.loaded_from_existing_file = True
             try:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
@@ -81,6 +85,7 @@ class CodeStore:
                         self._codes = dict(data.get("_codes", {}))
                         self._devices = dict(data.get("_devices", {}))
                         self._pairing_secret = str(data.get("_pairing_secret", "") or "")
+                        self._pairing_env_seed = str(data.get("_pairing_env_seed", "") or "")
                     else:
                         # Legacy flat format: {CODE: {label, created_at}}
                         self._codes = {
@@ -91,13 +96,26 @@ class CodeStore:
                 self._codes = {}
                 self._devices = {}
                 self._pairing_secret = ""
+                self._pairing_env_seed = ""
 
         env_pairing = (os.getenv("CUSTROLL_PAIRING_SECRET") or "").strip()
         if env_pairing:
-            self._pairing_secret = env_pairing
+            env_hash = hash_secret(env_pairing)
+            if not self._pairing_secret or env_hash != self._pairing_env_seed:
+                self._pairing_secret = env_pairing
+                self._pairing_env_seed = env_hash
+                self._save()
         elif not self._pairing_secret:
             self._pairing_secret = generate_pairing_secret()
+            self.pairing_secret_auto_generated = True
             self._save()
+            print(
+                f"\n[CUSTROLL] Auto-generated server pairing secret: {self._pairing_secret}\n"
+                f"[CUSTROLL] Saved in: {self.path.resolve()}\n"
+                f"[CUSTROLL] Enter this secret once in the Custroll app Settings to pair a device "
+                f"(or set CUSTROLL_PAIRING_SECRET in .env).\n",
+                flush=True,
+            )
 
         if not self._codes:
             self.create_code(label="default")
@@ -105,6 +123,7 @@ class CodeStore:
     def _save(self) -> None:
         payload = {
             "_pairing_secret": self._pairing_secret,
+            "_pairing_env_seed": self._pairing_env_seed,
             "_codes": self._codes,
             "_devices": self._devices,
         }
@@ -117,8 +136,17 @@ class CodeStore:
         os.replace(tmp, self.path)
 
     def get_pairing_secret(self) -> str:
+        return self._pairing_secret
+
+    def rotate_pairing_secret(self) -> str:
+        """Generate a new pairing secret and immediately invalidate the old one."""
+        new_secret = generate_pairing_secret()
+        self._pairing_secret = new_secret
         env_pairing = (os.getenv("CUSTROLL_PAIRING_SECRET") or "").strip()
-        return env_pairing or self._pairing_secret
+        if env_pairing:
+            self._pairing_env_seed = hash_secret(env_pairing)
+        self._save()
+        return new_secret
 
     def verify_pairing_secret(self, raw_secret: str) -> bool:
         provided = (raw_secret or "").strip()
@@ -126,6 +154,30 @@ class CodeStore:
         if not provided or not expected:
             return False
         return hmac.compare_digest(provided, expected)
+
+    def has_legacy_unpaired_codes(self) -> bool:
+        """Return True when legacy codes exist on disk with zero paired devices."""
+        return bool(self._codes) and len(self._devices) == 0
+
+    def format_legacy_upgrade_warning(self) -> str:
+        if not self.has_legacy_unpaired_codes():
+            return ""
+        return (
+            "\n"
+            "========================================================================\n"
+            "[CUSTROLL UPGRADE NOTICE] Legacy agent codes found, but 0 paired devices.\n"
+            "Existing 8-character codes still work for REST during the transition,\n"
+            "but devices must be paired once with the server pairing secret to attach\n"
+            "to /ws/device.\n"
+            "\n"
+            "Exact re-pair steps:\n"
+            "  1. Set CUSTROLL_PAIRING_SECRET in server/.env (or read `_pairing_secret`\n"
+            f"     from {self.path.resolve()}).\n"
+            "  2. Open Custroll on Android or Windows -> Settings.\n"
+            "  3. Enter your Server URL and Server Pairing Secret, then tap Save.\n"
+            "  4. See MIGRATION.md for full details.\n"
+            "========================================================================\n"
+        )
 
     def _mint_unique_code(self) -> str:
         for _ in range(30):
@@ -236,6 +288,46 @@ class CodeStore:
         if code in self._codes:
             return code
         return None
+
+    def revoke_device(self, device_id: str) -> dict[str, Any] | None:
+        """
+        Revoke a paired device:
+        - Removes the device record (invalidating its device_secret permanently)
+        - Unbinds and revokes its agent code
+        - Kills all pending WebSocket tickets for that device
+        """
+        dev_id = (device_id or "").strip()
+        if not dev_id:
+            return None
+        dev = self._devices.pop(dev_id, None)
+        if dev is None:
+            return None
+        owner_code = str(dev.get("owner_code", ""))
+        code_revoked = False
+        if owner_code and owner_code in self._codes:
+            del self._codes[owner_code]
+            code_revoked = True
+        tickets_killed = 0
+        for t in [k for k, v in self._ws_tickets.items() if str(v.get("device_id", "")) == dev_id]:
+            self._ws_tickets.pop(t, None)
+            tickets_killed += 1
+        self._save()
+        return {
+            "device_id": dev_id,
+            "owner_code": owner_code,
+            "code_revoked": code_revoked,
+            "tickets_killed": tickets_killed,
+        }
+
+    def get_device(self, device_id: str) -> dict[str, Any] | None:
+        dev = self._devices.get((device_id or "").strip())
+        return dict(dev) if dev is not None else None
+
+    def get_device_id_for_code(self, owner_code: str) -> str:
+        rec = self._codes.get(normalize_code(owner_code))
+        if isinstance(rec, dict) and rec.get("device_id"):
+            return str(rec["device_id"])
+        return ""
 
     def revoke(self, raw_code: str) -> bool:
         code = normalize_code(raw_code)

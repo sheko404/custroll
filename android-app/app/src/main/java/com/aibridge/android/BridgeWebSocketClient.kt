@@ -1,11 +1,16 @@
 package com.aibridge.android
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
+import androidx.core.app.NotificationCompat
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -44,6 +49,12 @@ class BridgeWebSocketClient(private val context: Context) {
 
     @Volatile
     private var serverRestarting = false
+
+    @Volatile
+    private var lockedOutUntilMs = 0L
+
+    @Volatile
+    private var lockoutRetryAfterSec = 60L
 
     private var reconnectDelaySec = 2L
     private var reconnectTask: ScheduledFuture<*>? = null
@@ -106,19 +117,6 @@ class BridgeWebSocketClient(private val context: Context) {
         networkCallback = null
     }
 
-    fun sendTwoFactorSetting(enabled: Boolean): Boolean {
-        val ws = webSocket ?: return false
-        return try {
-            val payload = JSONObject().apply {
-                put("type", "set_2fa")
-                put("enabled", enabled)
-            }
-            ws.send(payload.toString())
-        } catch (_: Exception) {
-            false
-        }
-    }
-
     fun sendTwoFactorResponse(
         challengeId: String,
         decision: String,
@@ -165,6 +163,8 @@ class BridgeWebSocketClient(private val context: Context) {
         fastWorker.execute {
             if (!shouldRun) return@execute
             var wsTicket = ""
+            var ticketLockedOutSec = 0L
+            var ticketUnauthorized = false
             try {
                 val ticketReq = Request.Builder()
                     .url("$httpBase/api/ws/ticket")
@@ -176,12 +176,32 @@ class BridgeWebSocketClient(private val context: Context) {
                     if (resp.isSuccessful) {
                         val body = resp.body?.string() ?: "{}"
                         wsTicket = JSONObject(body).optString("ticket", "").trim()
+                    } else if (resp.code == 429) {
+                        val retryAfter = resp.header("Retry-After")?.trim()?.toLongOrNull() ?: 60L
+                        ticketLockedOutSec = retryAfter.coerceIn(15L, 600L)
+                    } else if (resp.code == 401) {
+                        ticketUnauthorized = true
                     }
                 }
             } catch (_: Exception) {
             }
 
             if (!shouldRun) return@execute
+            if (ticketLockedOutSec > 0L) {
+                lockedOutUntilMs = System.currentTimeMillis() + ticketLockedOutSec * 1000L
+                lockoutRetryAfterSec = ticketLockedOutSec
+                BridgeConfig.updateConnectionStatus("Locked out (retry in ${ticketLockedOutSec}s)")
+                BridgeConfig.log("Locked out by server (HTTP 429). Backing off for ${ticketLockedOutSec}s...")
+                scheduleReconnect(explicitDelaySec = ticketLockedOutSec)
+                return@execute
+            }
+            if (ticketUnauthorized) {
+                BridgeConfig.updateConnectionStatus("Invalid device credential")
+                BridgeConfig.log("Device credential rejected (HTTP 401). Re-pair in Settings if revoked.")
+                scheduleReconnect(explicitDelaySec = 30L)
+                return@execute
+            }
+
             val url = if (wsTicket.isNotEmpty()) {
                 "$wsBase/ws/device?ticket=${URLEncoder.encode(wsTicket, "UTF-8")}&device_name=${URLEncoder.encode(deviceName, "UTF-8")}"
             } else {
@@ -212,7 +232,6 @@ class BridgeWebSocketClient(private val context: Context) {
                     put("type", "hello")
                     put("device_name", deviceName)
                     put("platform", "android")
-                    put("two_factor_enabled", BridgeConfig.isTwoFactorEnabled(context))
                     put("android_version", Build.VERSION.RELEASE ?: Build.VERSION.SDK_INT.toString())
                     put("screen_width", w)
                     put("screen_height", h)
@@ -246,6 +265,30 @@ class BridgeWebSocketClient(private val context: Context) {
                             BridgeConfig.log("Server is updating and restarting — reconnecting automatically...")
                             return
                         }
+                        "server_updated" -> {
+                            val updateId = peek.optString("update_id", "").trim()
+                            val version = peek.optString("version", "").trim()
+                            val summary = peek.optString("summary", "Server updated.").trim()
+                            if (updateId.isEmpty() || updateId != BridgeConfig.getLastSeenServerUpdateId(context)) {
+                                if (updateId.isNotEmpty()) {
+                                    BridgeConfig.setLastSeenServerUpdateId(context, updateId)
+                                }
+                                BridgeConfig.log("Server updated to v$version: $summary")
+                                showServerUpdatedNotification(version, summary)
+                            }
+                            return
+                        }
+                        "auth_error" -> {
+                            val errCode = peek.optString("code", "")
+                            if (errCode == "locked_out") {
+                                val retryAfter = peek.optLong("retry_after_seconds", 60L).coerceIn(15L, 600L)
+                                lockedOutUntilMs = System.currentTimeMillis() + retryAfter * 1000L
+                                lockoutRetryAfterSec = retryAfter
+                                BridgeConfig.updateConnectionStatus("Locked out (retry in ${retryAfter}s)")
+                                BridgeConfig.log(peek.optString("message", "Locked out by server."))
+                            }
+                            return
+                        }
                         "agent_control_state" -> {
                             val active = peek.optBoolean("active", false)
                             val cmd = peek.optString("command", "")
@@ -269,6 +312,19 @@ class BridgeWebSocketClient(private val context: Context) {
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
                 isConnected = false
                 BridgeConfig.setAgentControlling(false)
+                if (code == 4029 || System.currentTimeMillis() < lockedOutUntilMs) {
+                    val waitSec = lockoutRetryAfterSec.coerceIn(15L, 600L)
+                    BridgeConfig.updateConnectionStatus("Locked out (retry in ${waitSec}s)")
+                    BridgeConfig.log("Locked out ($code $reason). Backing off for ${waitSec}s...")
+                    scheduleReconnect(explicitDelaySec = waitSec)
+                    return
+                }
+                if (code == 4003) {
+                    BridgeConfig.updateConnectionStatus("Device revoked")
+                    BridgeConfig.log("Device revoked by server ($code $reason). Re-pair in Settings.")
+                    scheduleReconnect(explicitDelaySec = 60L)
+                    return
+                }
                 if (serverRestarting || code == 1012) {
                     reconnectDelaySec = reconnectDelaySec.coerceAtMost(2L)
                     BridgeConfig.updateConnectionStatus("Reconnecting (server update)...")
@@ -332,11 +388,48 @@ class BridgeWebSocketClient(private val context: Context) {
         }
     }
 
-    private fun scheduleReconnect() {
+    private fun showServerUpdatedNotification(version: String, summary: String) {
+        try {
+            val mgr = context.getSystemService(NotificationManager::class.java) ?: return
+            val channelId = "custroll_server_updates"
+            val ch = NotificationChannel(
+                channelId,
+                "Server Updates",
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply {
+                description = "Notifications when your self-hosted Custroll server applies an update."
+            }
+            mgr.createNotificationChannel(ch)
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            }
+            val pi = PendingIntent.getActivity(
+                context,
+                2009,
+                openIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val title = if (version.isNotBlank()) "Custroll Server Updated (v$version)" else "Custroll Server Updated"
+            val notif = NotificationCompat.Builder(context, channelId)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle(title)
+                .setContentText(summary)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(summary))
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build()
+            mgr.notify(2009, notif)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun scheduleReconnect(explicitDelaySec: Long? = null) {
         if (!shouldRun || scheduler.isShutdown) return
         reconnectTask?.cancel(false)
-        val delay = reconnectDelaySec
-        reconnectDelaySec = (reconnectDelaySec * 2).coerceAtMost(15L)
+        val delay = explicitDelaySec ?: reconnectDelaySec
+        if (explicitDelaySec == null) {
+            reconnectDelaySec = (reconnectDelaySec * 2).coerceAtMost(15L)
+        }
         BridgeConfig.log("Reconnecting in ${delay}s...")
         reconnectTask = scheduler.schedule({ connect() }, delay, TimeUnit.SECONDS)
     }

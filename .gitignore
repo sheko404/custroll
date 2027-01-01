@@ -3,6 +3,8 @@ server/.env
 server/codes.json
 server/two_factor.json
 server/audit.jsonl
+server/audit.jsonl.*
+server/last_update_notice.json
 server/version.json
 server/windows_version.json
 server/venv/

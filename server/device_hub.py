@@ -117,6 +117,19 @@ class DeviceHub:
     def total_connected(self) -> int:
         return len(self._devices)
 
+    def in_flight_count(self) -> int:
+        """Return total number of currently in-flight commands across all connected devices."""
+        return sum(max(sess.active_commands, len(sess.pending)) for sess in self._devices.values())
+
+    async def wait_for_drain(self, timeout: float = 60.0, poll_interval: float = 0.05) -> bool:
+        """Wait until all in-flight device commands finish before restarting. Returns True if drained."""
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        while self.in_flight_count() > 0:
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(max(0.01, float(poll_interval)))
+        return True
+
     async def notify_all_restarting(
         self,
         reason: str = "server_update",
@@ -185,15 +198,8 @@ class DeviceHub:
             )
             session.screen_width = int(payload.get("screen_width", session.screen_width))
             session.screen_height = int(payload.get("screen_height", session.screen_height))
-            if "two_factor_enabled" in payload:
-                enabled = bool(payload.get("two_factor_enabled"))
-                session.two_factor_enabled = enabled
-                two_factor_manager.set_enabled(session.owner_code, enabled, device_id=session.device_id)
-            return
-        if msg_type == "set_2fa":
-            enabled = bool(payload.get("enabled", False))
-            session.two_factor_enabled = enabled
-            two_factor_manager.set_enabled(session.owner_code, enabled, device_id=session.device_id)
+            # 2FA state is strictly controlled via device-credential REST (POST /api/2fa/settings),
+            # never mutable over WebSocket hello or set_2fa frames.
             return
         if msg_type == "two_factor_response":
             two_factor_manager.resolve_challenge(

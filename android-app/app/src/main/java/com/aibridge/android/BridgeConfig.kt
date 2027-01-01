@@ -19,6 +19,7 @@ object BridgeConfig {
     private const val KEY_SETUP_DONE = "setup_done"
     private const val KEY_TWO_FACTOR = "two_factor_enabled"
     private const val KEY_WANT_CONNECTED = "want_connected"
+    private const val KEY_LAST_SERVER_UPDATE_ID = "last_server_update_id"
 
     val DEFAULT_SERVER_URL: String = BuildConfig.DEFAULT_SERVER_URL.trim()
     val GITHUB_REPO: String = BuildConfig.GITHUB_REPO.trim().ifEmpty { "sheko404/custroll" }
@@ -135,6 +136,17 @@ object BridgeConfig {
         sp.edit().putString(KEY_PAIRING_SECRET, secret.trim()).apply()
     }
 
+    fun clearDeviceCredentials(ctx: Context) {
+        val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        sp.edit()
+            .putString(KEY_TOKEN, "")
+            .putString(KEY_DEVICE_SECRET, "")
+            .putString(KEY_PAIRING_SECRET, "")
+            .putBoolean(KEY_WANT_CONNECTED, false)
+            .apply()
+        notifyListeners()
+    }
+
     fun setDeviceId(ctx: Context, id: String) {
         val clean = id.trim()
         if (clean.isEmpty()) return
@@ -188,6 +200,16 @@ object BridgeConfig {
     fun setWantConnected(ctx: Context, want: Boolean) {
         val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         sp.edit().putBoolean(KEY_WANT_CONNECTED, want).apply()
+    }
+
+    fun getLastSeenServerUpdateId(ctx: Context): String {
+        val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return sp.getString(KEY_LAST_SERVER_UPDATE_ID, "") ?: ""
+    }
+
+    fun setLastSeenServerUpdateId(ctx: Context, updateId: String) {
+        val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        sp.edit().putString(KEY_LAST_SERVER_UPDATE_ID, updateId.trim()).apply()
     }
 
     fun getHttpBaseUrl(ctx: Context): String {

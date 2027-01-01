@@ -26,6 +26,7 @@ import websockets
 
 BASE_URL = os.getenv("TEST_BASE_URL", "http://127.0.0.1:8765").rstrip("/")
 WS_URL = BASE_URL.replace("http://", "ws://").replace("https://", "wss://")
+PAIRING_SECRET = os.getenv("CUSTROLL_PAIRING_SECRET", "cpair_test_bridge_secret")
 
 TINY_JPEG_B64 = (
     "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////"
@@ -58,8 +59,13 @@ def _mock_check_tree_generation(params: dict, cur_gen: int) -> tuple[int | None,
     return raw, None
 
 
-async def mock_android_device(code: str, device_id: str, device_name: str, app_pkg: str, stop_event: asyncio.Event):
-    uri = f"{WS_URL}/ws/device?device_id={device_id}&device_name={device_name}&code={code}"
+async def mock_android_device(device_secret: str, device_id: str, device_name: str, app_pkg: str, stop_event: asyncio.Event):
+    dev_hdr = {"Authorization": f"Bearer {device_secret}", "X-Custroll-Device-Secret": device_secret}
+    async with httpx.AsyncClient(base_url=BASE_URL, timeout=10.0) as tc:
+        r_t = await tc.post("/api/ws/ticket", headers=dev_hdr)
+        assert r_t.status_code == 200, f"WS ticket failed: {r_t.status_code} {r_t.text}"
+        ticket = r_t.json()["ticket"]
+    uri = f"{WS_URL}/ws/device?ticket={ticket}&device_name={device_name}"
     cur_gen = 0
     async with websockets.connect(uri) as ws:
         await ws.send(
@@ -263,9 +269,9 @@ async def mock_android_device(code: str, device_id: str, device_name: str, app_p
                 audio_auto_deleted = False
                 if fetch_url:
                     async with httpx.AsyncClient(timeout=10.0) as dl_client:
-                        dl1 = await dl_client.get(fetch_url)
+                        dl1 = await dl_client.get(fetch_url, headers=dev_hdr)
                         assert dl1.status_code == 200 and len(dl1.content) > 0, f"Call audio fetch failed: {dl1.status_code}"
-                        dl2 = await dl_client.get(fetch_url)
+                        dl2 = await dl_client.get(fetch_url, headers=dev_hdr)
                         assert dl2.status_code == 404, f"Call audio was not auto-deleted: {dl2.status_code}"
                         audio_auto_deleted = True
                 mode = "audio" if (fetch_url or params.get("audio_url")) else "tts"
@@ -301,7 +307,7 @@ async def mock_android_device(code: str, device_id: str, device_name: str, app_p
                     up_resp = await up_client.post(
                         push_url,
                         content=payload,
-                        headers={"X-Filename": "report.txt", "X-Mime-Type": "text/plain"},
+                        headers={**dev_hdr, "X-Filename": "report.txt", "X-Mime-Type": "text/plain"},
                     )
                     assert up_resp.status_code == 200, f"Push failed: {up_resp.status_code} {up_resp.text}"
                 resp = {
@@ -384,10 +390,10 @@ async def mock_android_device(code: str, device_id: str, device_name: str, app_p
             elif cmd == "receive_file":
                 fetch_url = params["fetch_url"]
                 async with httpx.AsyncClient(timeout=10.0) as dl_client:
-                    dl_resp = await dl_client.get(fetch_url)
+                    dl_resp = await dl_client.get(fetch_url, headers=dev_hdr)
                     assert dl_resp.status_code == 200, f"Fetch failed: {dl_resp.status_code}"
                     received_bytes = dl_resp.content
-                    dl_resp2 = await dl_client.get(fetch_url)
+                    dl_resp2 = await dl_client.get(fetch_url, headers=dev_hdr)
                     assert dl_resp2.status_code == 404, f"Expected 404 after auto-delete, got {dl_resp2.status_code}"
                 resp = {
                     "id": req_id,
@@ -416,20 +422,26 @@ def _parse_mcp(resp: httpx.Response) -> dict:
 
 async def run_tests():
     async with httpx.AsyncClient(base_url=BASE_URL, timeout=15.0) as client:
-        # 1. Mint two fresh 8-char alphanumeric codes
-        r_a = await client.post("/api/codes/new", json={"label": "test-alice"})
-        r_b = await client.post("/api/codes/new", json={"label": "test-bob"})
-        assert r_a.status_code == 200 and r_b.status_code == 200
+        # 1. Pair two isolated devices via POST /api/devices/pair (with server pairing secret)
+        pair_hdr = {"X-Custroll-Pairing-Secret": PAIRING_SECRET}
+        r_a = await client.post("/api/devices/pair", headers=pair_hdr, json={"label": "test-alice", "device_id": "phone-alice"})
+        r_b = await client.post("/api/devices/pair", headers=pair_hdr, json={"label": "test-bob", "device_id": "phone-bob"})
+        assert r_a.status_code == 200 and r_b.status_code == 200, (r_a.text, r_b.text)
         code_a = r_a.json()["code"]
+        secret_a = r_a.json()["device_secret"]
         code_b = r_b.json()["code"]
+        secret_b = r_b.json()["device_secret"]
         assert re.fullmatch(r"[A-Z0-9]{8}", code_a), f"Bad code format: {code_a}"
         assert re.fullmatch(r"[A-Z0-9]{8}", code_b), f"Bad code format: {code_b}"
         assert code_a != code_b
-        print(f"[PASS] Generated 8-char codes: Alice={code_a}, Bob={code_b}")
+        # Disable default-on 2FA for these mock devices via device-credential REST so bridge command tests run non-interactively
+        assert (await client.post("/api/2fa/settings", headers={"Authorization": f"Bearer {secret_a}"}, json={"enabled": False})).status_code == 200
+        assert (await client.post("/api/2fa/settings", headers={"Authorization": f"Bearer {secret_b}"}, json={"enabled": False})).status_code == 200
+        print(f"[PASS] Paired devices & generated 8-char codes: Alice={code_a}, Bob={code_b}")
 
         stop_event = asyncio.Event()
-        t_a = asyncio.create_task(mock_android_device(code_a, "phone-alice", "AlicePhone", "com.alice.app", stop_event))
-        t_b = asyncio.create_task(mock_android_device(code_b, "phone-bob", "BobPhone", "com.bob.app", stop_event))
+        t_a = asyncio.create_task(mock_android_device(secret_a, "phone-alice", "AlicePhone", "com.alice.app", stop_event))
+        t_b = asyncio.create_task(mock_android_device(secret_b, "phone-bob", "BobPhone", "com.bob.app", stop_event))
         await asyncio.sleep(0.7)
 
         hdr_a = {"Authorization": f"Bearer {code_a}"}
@@ -453,10 +465,12 @@ async def run_tests():
             assert r_cross.status_code == 403, f"Expected 403, got {r_cross.status_code} {r_cross.text}"
             print("[PASS] REST cross-phone access blocked (403 Forbidden)")
 
-            # 5. Case-insensitive code check + bumps cur_gen to 1
-            r_tree_lower = await client.get(f"/api/tree?format=text&code={code_a.lower()}")
+            # 5. Query-string ?code= rejected (401); case-insensitive Authorization header works & bumps cur_gen to 1
+            r_qs_bad = await client.get(f"/api/tree?format=text&code={code_a.lower()}")
+            assert r_qs_bad.status_code == 401, f"Query-string ?code= MUST be rejected, got {r_qs_bad.status_code}"
+            r_tree_lower = await client.get("/api/tree?format=text", headers={"Authorization": f"Bearer {code_a.lower()}"})
             assert r_tree_lower.status_code == 200 and "Owned by AlicePhone" in r_tree_lower.text
-            print("[PASS] Case-insensitive ?code= works & targets only owner's phone")
+            print("[PASS] Query-string ?code= rejected (401) & case-insensitive Authorization header targets only owner's phone")
 
             # 6. Screenshot works + returns scale headers
             r_shot = await client.get("/api/screenshot?raw=true", headers=hdr_a)
@@ -475,10 +489,10 @@ async def run_tests():
 
             # 6c. Auto-updater version endpoint & health version
             r_ver = await client.get("/api/version")
-            assert r_ver.status_code == 200 and r_ver.json()["version_code"] >= 11, r_ver.text
+            assert r_ver.status_code == 200 and r_ver.json()["version_code"] >= 18, r_ver.text
             r_hlth = await client.get("/health")
-            assert r_hlth.status_code == 200 and r_hlth.json()["version"] == "3.7.0", r_hlth.text
-            print("[PASS] Auto-updater /api/version & /health report v3.7.0 (version_code >= 11)")
+            assert r_hlth.status_code == 200 and r_hlth.json()["version"] == "4.0.0", r_hlth.text
+            print("[PASS] Auto-updater /api/version & /health report v4.0.0 (version_code >= 18)")
 
             # 6d. Exact bug-report tree_generation tests across ALL write endpoints!
             # Read /api/find to establish a known current generation (cur_gen == 2)
@@ -551,7 +565,7 @@ async def run_tests():
             # 6f. Proxy header support (X-Forwarded-Proto -> https in /agent-guide; X-Forwarded-For rate-limit isolation)
             r_guide = await client.get("/agent-guide", headers={**hdr_a, "X-Forwarded-Proto": "https"})
             assert r_guide.status_code == 200 and "Base URL: https://" in r_guide.text, r_guide.text[:300]
-            assert "Custroll v3.7.0" in r_guide.text and "/api/call" in r_guide.text
+            assert "Custroll v4.0.0" in r_guide.text and "/api/call" in r_guide.text
             print("[PASS] Proxy X-Forwarded-Proto respected in /agent-guide (https://)")
 
             # 6f-2. Four consecutive blank-area taps all report injected:true, delivered:true, changed:false, effect:no_change
@@ -680,10 +694,13 @@ async def run_tests():
             print("[PASS] v3.7.0 Agent Incoming Calls (TTS, base64 audio, multipart upload, scheduled calls, cross-owner 403, cancel)")
             print("[PASS] All REST endpoints verified")
 
-            # 6h. Rotate code removes old code and returns new 8-char code
-            r_tmp = await client.post("/api/codes/new", json={"label": "rotate-test"})
+            # 6h. Rotate code via device credential removes old code and returns new 8-char code
+            r_tmp = await client.post("/api/devices/pair", headers=pair_hdr, json={"label": "rotate-test", "device_id": "phone-rotate-tmp"})
+            assert r_tmp.status_code == 200, r_tmp.text
             old_tmp = r_tmp.json()["code"]
-            r_rot = await client.post("/api/codes/rotate", headers={"Authorization": f"Bearer {old_tmp}"})
+            tmp_secret = r_tmp.json()["device_secret"]
+            assert (await client.post("/api/2fa/settings", headers={"Authorization": f"Bearer {tmp_secret}"}, json={"enabled": False})).status_code == 200
+            r_rot = await client.post("/api/codes/rotate", headers={"Authorization": f"Bearer {tmp_secret}"})
             assert r_rot.status_code == 200 and r_rot.json()["revoked"] is True, r_rot.text
             new_tmp = r_rot.json()["code"]
             assert new_tmp != old_tmp and re.fullmatch(r"[A-Z0-9]{8}", new_tmp)
@@ -691,7 +708,9 @@ async def run_tests():
             assert r_old_check.status_code == 401, "Old code should be revoked!"
             r_new_check = await client.get("/api/devices", headers={"Authorization": f"Bearer {new_tmp}"})
             assert r_new_check.status_code == 200, "New rotated code should work!"
-            print(f"[PASS] Code rotation (/api/codes/rotate): {old_tmp} -> {new_tmp} (old revoked)")
+            # Clean up temporary paired device via DELETE /api/devices/{device_id}
+            assert (await client.delete("/api/devices/phone-rotate-tmp", headers={"Authorization": f"Bearer {tmp_secret}"})).status_code == 200
+            print(f"[PASS] Code rotation (/api/codes/rotate) & device revocation: {old_tmp} -> {new_tmp} (old revoked)")
 
             # 7. MCP isolation + MCP tree_generation forwarding
             def mcp_hdrs(code: str) -> dict[str, str]:
@@ -761,7 +780,7 @@ async def run_tests():
                 assert mv_body.get("ok") is True, (tool_name, mv_body)
             print("[PASS] MCP /mcp/ isolation, tree_generation forwarding & all v3.6.0 MCP tools")
 
-            print("\nALL CUSTROLL v3.7.0 TESTS PASSED!")
+            print("\nALL CUSTROLL v4.0.0 BRIDGE TESTS PASSED!")
         finally:
             stop_event.set()
             await asyncio.gather(t_a, t_b)

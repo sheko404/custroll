@@ -28,7 +28,7 @@ object NotificationStore {
         "(?i)\\b(otp|one[-\\s]?time|verification\\s+code|verify\\s+code|security\\s+code|login\\s+code|sign[-\\s]?in\\s+code|passcode|auth(?:entication)?\\s+code|2fa|mfa|confirm(?:ation)?\\s+code|pin\\s+code|secret\\s+code)\\b|رمز\\s*التحقق|كود\\s*التحقق|رمز\\s*التأكيد"
     )
     private val OTP_DIGITS_REGEX = Regex("\\b\\d{4,8}\\b|\\b\\d{3}[\\s-]\\d{3}\\b")
-    private val AUTH_APP_PACKAGES = listOf("authenticator", "authy", "duo", "aegis", "andotp", "okta")
+    private val AUTH_APP_PACKAGES = listOf("authenticator", "authy", "duomobile", "duosecurity", "aegis", "andotp", "okta")
 
     fun isOtpLike(packageName: String, text: String): Boolean {
         val t = text.trim()

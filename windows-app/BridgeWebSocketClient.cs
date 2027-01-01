@@ -16,6 +16,7 @@ public sealed class BridgeWebSocketClient : IDisposable
     private volatile ClientWebSocket? _activeWs;
     private volatile bool _serverRestarting;
     private int _requestedReconnectDelaySec = 2;
+    private volatile int _lockoutBackoffSec = 0;
 
     public BridgeWebSocketClient(WindowsBridgeController controller)
     {
@@ -46,26 +47,6 @@ public sealed class BridgeWebSocketClient : IDisposable
         _loopTask = null;
         BridgeConfig.ConnectionStatus = "Disconnected";
         BridgeConfig.Log("Bridge stopped.");
-    }
-
-    public async Task<bool> SendTwoFactorSettingAsync(bool enabled)
-    {
-        var ws = _activeWs;
-        if (ws == null || ws.State != WebSocketState.Open) return false;
-        try
-        {
-            var payload = new JsonObject
-            {
-                ["type"] = "set_2fa",
-                ["enabled"] = enabled
-            };
-            await SendJsonAsync(ws, payload.ToJsonString(), CancellationToken.None);
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
     }
 
     public async Task<bool> SendTwoFactorResponseAsync(
@@ -119,6 +100,8 @@ public sealed class BridgeWebSocketClient : IDisposable
             var httpBase = BridgeConfig.GetHttpBaseUrl();
 
             string wsTicket = "";
+            int ticketLockoutSec = 0;
+            bool ticketUnauthorized = false;
             try
             {
                 using var ticketReq = new HttpRequestMessage(HttpMethod.Post, $"{httpBase}/api/ws/ticket");
@@ -132,8 +115,40 @@ public sealed class BridgeWebSocketClient : IDisposable
                     if (tDoc.RootElement.TryGetProperty("ticket", out var tEl))
                         wsTicket = (tEl.GetString() ?? "").Trim();
                 }
+                else if ((int)ticketResp.StatusCode == 429)
+                {
+                    int retryAfter = 60;
+                    if (ticketResp.Headers.TryGetValues("Retry-After", out var vals))
+                    {
+                        var first = vals.FirstOrDefault()?.Trim();
+                        if (int.TryParse(first, out var parsed) && parsed > 0)
+                            retryAfter = parsed;
+                    }
+                    ticketLockoutSec = Math.Clamp(retryAfter, 15, 600);
+                }
+                else if (ticketResp.StatusCode == System.Net.HttpStatusCode.Unauthorized)
+                {
+                    ticketUnauthorized = true;
+                }
             }
             catch { }
+
+            if (ticketLockoutSec > 0)
+            {
+                BridgeConfig.ConnectionStatus = $"Locked out (retry in {ticketLockoutSec}s)";
+                BridgeConfig.Log($"Locked out by server (HTTP 429). Backing off for {ticketLockoutSec}s...");
+                try { await Task.Delay(TimeSpan.FromSeconds(ticketLockoutSec), ct); }
+                catch (OperationCanceledException) { break; }
+                continue;
+            }
+            if (ticketUnauthorized)
+            {
+                BridgeConfig.ConnectionStatus = "Invalid device credential";
+                BridgeConfig.Log("Device credential rejected (HTTP 401). Re-pair in Settings if revoked.");
+                try { await Task.Delay(TimeSpan.FromSeconds(30), ct); }
+                catch (OperationCanceledException) { break; }
+                continue;
+            }
 
             var uri = !string.IsNullOrEmpty(wsTicket)
                 ? new Uri($"{wsBase}/ws/device?ticket={Uri.EscapeDataString(wsTicket)}&device_name={Uri.EscapeDataString(deviceName)}")
@@ -147,6 +162,7 @@ public sealed class BridgeWebSocketClient : IDisposable
                 ws.Options.SetRequestHeader("X-Custroll-Device-Secret", deviceSecret);
             }
 
+            _lockoutBackoffSec = 0;
             try
             {
                 BridgeConfig.ConnectionStatus = "Connecting...";
@@ -166,7 +182,6 @@ public sealed class BridgeWebSocketClient : IDisposable
                     ["type"] = "hello",
                     ["device_name"] = deviceName,
                     ["platform"] = "windows",
-                    ["two_factor_enabled"] = BridgeConfig.GetTwoFactorEnabled(),
                     ["android_version"] = $"Windows {Environment.OSVersion.Version.Major}.{Environment.OSVersion.Version.Build}",
                     ["screen_width"] = w,
                     ["screen_height"] = h
@@ -199,6 +214,15 @@ public sealed class BridgeWebSocketClient : IDisposable
             }
 
             if (ct.IsCancellationRequested) break;
+            if (_lockoutBackoffSec > 0)
+            {
+                int waitSec = Math.Clamp(_lockoutBackoffSec, 15, 600);
+                BridgeConfig.ConnectionStatus = $"Locked out (retry in {waitSec}s)";
+                BridgeConfig.Log($"Locked out — backing off for {waitSec}s...");
+                try { await Task.Delay(TimeSpan.FromSeconds(waitSec), ct); }
+                catch (OperationCanceledException) { break; }
+                continue;
+            }
             if (_serverRestarting)
             {
                 backoffSec = Math.Clamp(_requestedReconnectDelaySec, 1, 2);
@@ -230,7 +254,19 @@ public sealed class BridgeWebSocketClient : IDisposable
                 if (result.MessageType == WebSocketMessageType.Close)
                 {
                     int closeCode = (int?)result.CloseStatus ?? 0;
-                    if (closeCode == 1012 || _serverRestarting)
+                    if (closeCode == 4029)
+                    {
+                        if (_lockoutBackoffSec <= 0) _lockoutBackoffSec = 60;
+                        BridgeConfig.ConnectionStatus = $"Locked out (retry in {_lockoutBackoffSec}s)";
+                        BridgeConfig.Log($"Locked out ({closeCode} {result.CloseStatusDescription}); backing off...");
+                    }
+                    else if (closeCode == 4003)
+                    {
+                        _lockoutBackoffSec = 60;
+                        BridgeConfig.ConnectionStatus = "Device revoked";
+                        BridgeConfig.Log($"Device revoked ({closeCode} {result.CloseStatusDescription}). Re-pair in Settings.");
+                    }
+                    else if (closeCode == 1012 || _serverRestarting)
                     {
                         _serverRestarting = true;
                         BridgeConfig.ConnectionStatus = "Reconnecting (server update)...";
@@ -285,6 +321,32 @@ public sealed class BridgeWebSocketClient : IDisposable
                 BridgeConfig.SetAgentControlling(false);
                 BridgeConfig.ConnectionStatus = "Reconnecting (server update)...";
                 BridgeConfig.Log("Server is updating and restarting — reconnecting automatically...");
+                return;
+            }
+            if (type == "server_updated")
+            {
+                string updateId = root.TryGetProperty("update_id", out var uEl) ? (uEl.GetString() ?? "").Trim() : "";
+                string version = root.TryGetProperty("version", out var vEl) ? (vEl.GetString() ?? "").Trim() : "";
+                string summary = root.TryGetProperty("summary", out var sEl) ? (sEl.GetString() ?? "").Trim() : "Server updated.";
+                if (string.IsNullOrEmpty(updateId) || !string.Equals(updateId, BridgeConfig.GetLastSeenServerUpdateId(), StringComparison.Ordinal))
+                {
+                    if (!string.IsNullOrEmpty(updateId))
+                        BridgeConfig.SetLastSeenServerUpdateId(updateId);
+                    BridgeConfig.Log($"Server updated to v{version}: {summary}");
+                    try { BridgeConfig.OnServerUpdated?.Invoke(version, summary); } catch { }
+                }
+                return;
+            }
+            if (type == "auth_error")
+            {
+                string errCode = root.TryGetProperty("code", out var ecEl) ? (ecEl.GetString() ?? "") : "";
+                if (errCode == "locked_out")
+                {
+                    int retryAfter = root.TryGetProperty("retry_after_seconds", out var raEl) && raEl.TryGetInt32(out var rSec) ? rSec : 60;
+                    _lockoutBackoffSec = Math.Clamp(retryAfter, 15, 600);
+                    BridgeConfig.ConnectionStatus = $"Locked out (retry in {_lockoutBackoffSec}s)";
+                    BridgeConfig.Log(root.TryGetProperty("message", out var mEl) ? (mEl.GetString() ?? "Locked out.") : "Locked out by server.");
+                }
                 return;
             }
             if (type == "agent_control_state")

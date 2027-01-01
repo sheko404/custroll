@@ -120,8 +120,12 @@ internal static class TestRunner
             var otpRec = NotificationStore.RecordNotification("sms", "Bank", "Your OTP code is 482910", timestampMs: 6500L);
             Assert(otpRec != null && otpRec.Text == NotificationStore.OtpPlaceholder, "OTP notification must be redacted");
             Assert(NotificationStore.QueryNotifications(query: "482910").Count == 0, "Raw OTP digits must never be stored");
+            var duoLingo = NotificationStore.RecordNotification("com.duolingo", "Duolingo", "Keep your 1000 day streak!", timestampMs: 6600L);
+            Assert(duoLingo != null && duoLingo.Text == "Keep your 1000 day streak!", "Duolingo must NOT be falsely redacted by duo auth filter");
+            var duoMobile = NotificationStore.RecordNotification("com.duosecurity.duomobile", "Duo Mobile", "654321", timestampMs: 6700L);
+            Assert(duoMobile != null && duoMobile.Text == NotificationStore.OtpPlaceholder, "Duo Mobile numeric passcode must be redacted");
             NotificationStore.RecordNotification("mail", "Alert", "Build OK", timestampMs: 7000L);
-            Assert(NotificationStore.QueryNotifications().Count == 3, "dedup");
+            Assert(NotificationStore.QueryNotifications().Count == 5, "dedup");
             Assert(NotificationStore.QueryNotifications(pkgFilter: "whatsapp", query: "Meeting").Count == 1, "filter");
             Assert(NotificationStore.QueryNotifications(sinceMs: 6800L, query: "*").Count == 1, "wildcard");
 
@@ -326,6 +330,7 @@ internal static class TestRunner
                             fuEnabled.Show();
                             Assert(!fuEnabled.OpenNotificationsButton.Visible, "FirstUseForm must not ask to enable notifications when already enabled");
                             Assert(!fuEnabled.ServerUrlTextBox.Visible, "FirstUseForm hides Server URL when already configured");
+                            Assert(fuEnabled.IntroTextBox.Text.Contains("Emergency Stop") && fuEnabled.IntroTextBox.Text.Contains("Settings"), "FirstUseForm must note emergency stop hotkey and where to change it");
                             Assert(fuEnabled.GetStartedButton.Text == "Get Started", "FirstUseForm Get Started button");
                             fuEnabled.Close();
                         }
@@ -336,17 +341,35 @@ internal static class TestRunner
                             Assert(fuDisabled.ServerUrlTextBox.Visible, "FirstUseForm shows Server URL when not configured");
                             fuDisabled.Close();
                         }
-                        using (var sfEmpty = new SettingsForm(initialSavedApprovalsCount: 0))
+                        using (var sfEmpty = new SettingsForm(
+                            initialSavedApprovalsCount: 0,
+                            onTryRegisterHotkey: hk => hk == "Ctrl+Alt+X" ? (false, "Hotkey already in use") : (true, "")))
                         {
                             sfEmpty.Show();
                             Assert(sfEmpty.Text == "Settings", $"Expected plain Settings title, got '{sfEmpty.Text}'");
                             Assert(sfEmpty.ServerUrlTextBox.AccessibleName == "Server URL", "Settings Server URL input");
-                            Assert(sfEmpty.StopHotkeyComboBox.Items.Count >= 3, "Global Stop Hotkey presets");
+                            // Hotkey picker capture flow: Space -> combo -> Escape cancels; Space -> combo -> Enter commits + surfaces registration failure
+                            var origHk = sfEmpty.StopHotkeyTextBox.CommittedHotkey;
+                            Assert(sfEmpty.StopHotkeyTextBox.HandlePickerKey(Keys.Space) && sfEmpty.StopHotkeyTextBox.IsCapturing, "Space starts hotkey capture");
+                            Assert(sfEmpty.StopHotkeyTextBox.HandlePickerKey(Keys.Control | Keys.Shift | Keys.K), "Combo captured");
+                            Assert(sfEmpty.StopHotkeyTextBox.Text.Contains("Ctrl+Shift+K"), "Readable combo shown during capture");
+                            Assert(sfEmpty.StopHotkeyTextBox.HandlePickerKey(Keys.Escape) && !sfEmpty.StopHotkeyTextBox.IsCapturing, "Escape cancels capture");
+                            Assert(sfEmpty.StopHotkeyTextBox.CommittedHotkey == origHk, "Escape restores previous hotkey");
+
+                            Assert(sfEmpty.StopHotkeyTextBox.HandlePickerKey(Keys.Space), "Space starts capture again");
+                            Assert(sfEmpty.StopHotkeyTextBox.HandlePickerKey(Keys.Control | Keys.Alt | Keys.X), "Ctrl+Alt+X captured");
+                            Assert(sfEmpty.StopHotkeyTextBox.HandlePickerKey(Keys.Return) && !sfEmpty.StopHotkeyTextBox.IsCapturing, "Enter commits hotkey");
+                            Assert(sfEmpty.StopHotkeyTextBox.CommittedHotkey == "Ctrl+Alt+X", "Committed hotkey updated");
+                            Assert(sfEmpty.HotkeyStatusLabel.Text.Contains("already in use"), "Registration failure shown on screen");
+                            BridgeConfig.SetStopHotkey(origHk);
+
                             Assert(BridgeConfig.TryParseHotkey("Ctrl+Shift+Escape", out uint mods, out uint vk) && mods != 0 && vk != 0, "Hotkey parser works");
+                            Assert(BridgeConfig.TryParseHotkey("Ctrl+Alt+X", out uint mods2, out uint vk2) && mods2 != 0 && vk2 == (uint)Keys.X, "Custom combo parser works");
                             Assert(sfEmpty.TwoFactorCheckBox.Text == "Enable Two-Factor Authentication", "Settings checkbox label");
                             Assert(!sfEmpty.ClearApprovalsButton.Visible, "Clear Saved Approvals button must be hidden when 0 approvals exist");
                             Assert(sfEmpty.CheckUpdatesButton.Text == "Check for Updates", "Check for Updates button inside Settings");
                             Assert(sfEmpty.AuditLogButton.Text == "Activity Audit Log", "Activity Audit Log button inside Settings");
+                            Assert(sfEmpty.ForgetDeviceButton.Text == "Forget This Device", "Forget This Device button inside Settings");
                             sfEmpty.Close();
                         }
                         var tmpAudit = Path.Combine(Path.GetTempPath(), $"custroll_audit_test_{Guid.NewGuid():N}.jsonl");

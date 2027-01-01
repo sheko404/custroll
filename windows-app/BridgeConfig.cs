@@ -15,6 +15,7 @@ public sealed class BridgeConfigData
     public bool TwoFactorEnabled { get; set; } = true;
     public bool SetupDone { get; set; } = false;
     public string StopHotkey { get; set; } = "Ctrl+Shift+Escape";
+    public string LastSeenServerUpdateId { get; set; } = "";
 }
 
 public static class BridgeConfig
@@ -40,6 +41,8 @@ public static class BridgeConfig
     public static volatile bool IsBridgeRunning = false;
     public static volatile bool IsAgentControlling = false;
     public static volatile string ActiveControlSummary = "";
+    public static volatile string HotkeyRegistrationError = "";
+    public static Action<string, string>? OnServerUpdated;
 
     public static readonly string[] StopHotkeyPresets =
     {
@@ -64,6 +67,38 @@ public static class BridgeConfig
         NotifyListeners();
     }
 
+    public static bool IsModifierKey(Keys keyCode) =>
+        keyCode is Keys.ControlKey or Keys.LControlKey or Keys.RControlKey
+            or Keys.ShiftKey or Keys.LShiftKey or Keys.RShiftKey
+            or Keys.Menu or Keys.LMenu or Keys.RMenu
+            or Keys.LWin or Keys.RWin
+            or Keys.Control or Keys.Shift or Keys.Alt;
+
+    public static string FormatKeyName(Keys keyCode)
+    {
+        if (keyCode == Keys.Escape) return "Escape";
+        if (keyCode == Keys.Space) return "Space";
+        if (keyCode == Keys.Return) return "Enter";
+        if (keyCode == Keys.Back) return "Backspace";
+        if (keyCode == Keys.Prior) return "PageUp";
+        if (keyCode == Keys.Next) return "PageDown";
+        if (keyCode >= Keys.D0 && keyCode <= Keys.D9) return ((char)('0' + (keyCode - Keys.D0))).ToString();
+        return keyCode.ToString();
+    }
+
+    public static string? FormatHotkey(bool ctrl, bool alt, bool shift, Keys keyCode, bool win = false)
+    {
+        if (keyCode == Keys.None || IsModifierKey(keyCode)) return null;
+        if (!ctrl && !alt && !shift && !win) return null;
+        var parts = new List<string>();
+        if (ctrl) parts.Add("Ctrl");
+        if (alt) parts.Add("Alt");
+        if (shift) parts.Add("Shift");
+        if (win) parts.Add("Win");
+        parts.Add(FormatKeyName(keyCode));
+        return string.Join("+", parts);
+    }
+
     public static bool TryParseHotkey(string spec, out uint modifiers, out uint vk)
     {
         modifiers = NativeWin32.MOD_NOREPEAT;
@@ -75,8 +110,14 @@ public static class BridgeConfig
             if (part is "CTRL" or "CONTROL") modifiers |= NativeWin32.MOD_CONTROL;
             else if (part == "SHIFT") modifiers |= NativeWin32.MOD_SHIFT;
             else if (part == "ALT") modifiers |= NativeWin32.MOD_ALT;
+            else if (part is "WIN" or "WINDOWS") modifiers |= NativeWin32.MOD_WIN;
             else if (part is "ESC" or "ESCAPE") vk = (uint)Keys.Escape;
-            else if (Enum.TryParse<Keys>(rawPart, ignoreCase: true, out var parsed)) vk = (uint)parsed;
+            else if (part == "ENTER") vk = (uint)Keys.Return;
+            else if (part == "BACKSPACE") vk = (uint)Keys.Back;
+            else if (part == "PAGEUP") vk = (uint)Keys.Prior;
+            else if (part == "PAGEDOWN") vk = (uint)Keys.Next;
+            else if (part.Length == 1 && part[0] >= '0' && part[0] <= '9') vk = (uint)(Keys.D0 + (part[0] - '0'));
+            else if (Enum.TryParse<Keys>(rawPart, ignoreCase: true, out var parsed) && !IsModifierKey(parsed)) vk = (uint)parsed;
         }
         return vk != 0 && (modifiers & ~NativeWin32.MOD_NOREPEAT) != 0;
     }
@@ -206,6 +247,18 @@ public static class BridgeConfig
         }
     }
 
+    public static void ClearDeviceCredentials()
+    {
+        lock (FileLock)
+        {
+            _data.Token = "";
+            _data.DeviceSecret = "";
+            _data.PairingSecret = "";
+            SaveInternal();
+        }
+        NotifyListeners();
+    }
+
     public static void SetDeviceId(string? id)
     {
         var clean = (id ?? "").Trim();
@@ -268,6 +321,20 @@ public static class BridgeConfig
         lock (FileLock)
         {
             _data.SetupDone = done;
+            SaveInternal();
+        }
+    }
+
+    public static string GetLastSeenServerUpdateId()
+    {
+        lock (FileLock) return _data.LastSeenServerUpdateId?.Trim() ?? "";
+    }
+
+    public static void SetLastSeenServerUpdateId(string? updateId)
+    {
+        lock (FileLock)
+        {
+            _data.LastSeenServerUpdateId = (updateId ?? "").Trim();
             SaveInternal();
         }
     }

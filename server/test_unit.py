@@ -165,6 +165,81 @@ class ServerUnitTests(unittest.TestCase):
             self.assertGreater(auth.get_code_lockout_remaining(target_code), 0.0)
             auth.clear_code_failures(target_code)
 
+    def test_device_revocation_pairing_rotation_and_stdout_banner(self):
+        import contextlib
+        import io
+        import os
+
+        old_env = os.environ.pop("CUSTROLL_PAIRING_SECRET", None)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td) / "codes.json"
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    store = auth.CodeStore(path=p)
+                out = buf.getvalue()
+                initial_pair = store.get_pairing_secret()
+                self.assertTrue(initial_pair.startswith("cpair_"))
+                self.assertIn(initial_pair, out, "Auto-generated pairing secret must be printed to stdout")
+                self.assertIn(str(p.resolve()), out, "codes.json path must be printed with pairing secret")
+
+                paired = store.pair_device(label="revoke-me", device_id="dev-revoke-1")
+                code = paired["code"]
+                secret = paired["device_secret"]
+                ticket = store.issue_ws_ticket("dev-revoke-1")["ticket"]
+
+                # Rotate pairing secret -> old secret immediately invalid, new secret valid
+                new_pair = store.rotate_pairing_secret()
+                self.assertNotEqual(new_pair, initial_pair)
+                self.assertFalse(store.verify_pairing_secret(initial_pair))
+                self.assertTrue(store.verify_pairing_secret(new_pair))
+
+                # Revoke device -> removes device record, unbinds/revokes code, kills WS tickets
+                rev = store.revoke_device("dev-revoke-1")
+                self.assertIsNotNone(rev)
+                assert rev is not None
+                self.assertTrue(rev["code_revoked"])
+                self.assertEqual(rev["tickets_killed"], 1)
+                self.assertIsNone(store.verify_device_secret(secret))
+                self.assertIsNone(store.is_valid(code))
+                self.assertIsNone(store.consume_ws_ticket(ticket))
+                self.assertIsNone(store.revoke_device("dev-revoke-1"))
+        finally:
+            if old_env is not None:
+                os.environ["CUSTROLL_PAIRING_SECRET"] = old_env
+
+    def test_legacy_codes_upgrade_warning_and_rest_compatibility(self):
+        import json as _json
+        import os
+
+        old_env = os.environ.pop("CUSTROLL_PAIRING_SECRET", None)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td) / "codes.json"
+                # Write a legacy v3.x flat codes.json with no _devices key
+                p.write_text(
+                    _json.dumps({"LEGACY23": {"label": "old-phone", "created_at": 1700000000}}),
+                    encoding="utf-8",
+                )
+                store = auth.CodeStore(path=p)
+                # Legacy code MUST keep working for REST during transition
+                self.assertEqual(store.is_valid("LEGACY23"), "LEGACY23")
+                self.assertTrue(store.has_legacy_unpaired_codes())
+                warn = store.format_legacy_upgrade_warning()
+                self.assertIn("CUSTROLL_PAIRING_SECRET", warn)
+                self.assertIn("MIGRATION.md", warn)
+                self.assertIn(str(p.resolve()), warn)
+
+                # Once a device pairs, warning clears while legacy code still works
+                paired = store.pair_device(label="migrated-phone", device_id="and-migrated")
+                self.assertFalse(store.has_legacy_unpaired_codes())
+                self.assertEqual(store.format_legacy_upgrade_warning(), "")
+                self.assertEqual(store.is_valid("LEGACY23"), "LEGACY23")
+                self.assertEqual(store.is_valid(paired["code"]), paired["code"])
+        finally:
+            if old_env is not None:
+                os.environ["CUSTROLL_PAIRING_SECRET"] = old_env
+
     def test_file_relay_cache_owner_isolation_and_auto_delete(self):
         cache = fc.FileRelayCache()
         item = cache.put("AAAAAAAA", "../evil name?.apk", b"APKBYTES", "application/vnd.android.package-archive")
@@ -468,30 +543,61 @@ class ServerUnitTests(unittest.TestCase):
 
         asyncio.run(run_scenarios())
 
-    def test_audit_log_append_only_and_owner_isolation(self):
+    def test_audit_log_append_only_rotation_and_device_keying(self):
+        import asyncio
         import audit_log as al
 
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "audit.jsonl"
-            log = al.AuditLog(path=p)
+            log = al.AuditLog(path=p, max_bytes=450, backup_count=2)
             log.append("CODEAAAA", "win-1", "198.51.100.1", "GET /api/screen", "allow_once", agent_name="AgentA", status_code=200)
             log.append("CODEBBBB", "and-1", "198.51.100.2", "POST /api/click", "2fa_denied", agent_name="AgentB", status_code=403)
-            log.append("CODEAAAA", "win-1", "198.51.100.1", "POST /api/type", "rule_timed", agent_name="AgentA", status_code=200)
+            # Simulate code rotation for win-1 (CODEAAAA -> CODENEWW): device_id stays "win-1"!
+            log.append("CODENEWW", "win-1", "198.51.100.1", "POST /api/type", "rule_timed", agent_name="AgentA", status_code=200)
 
-            a_entries = log.read_recent("CODEAAAA", limit=10)
-            self.assertEqual(len(a_entries), 2)
-            self.assertEqual(a_entries[0]["endpoint"], "POST /api/type")
-            self.assertEqual(a_entries[0]["two_factor_decision"], "rule_timed")
-            self.assertEqual(a_entries[1]["endpoint"], "GET /api/screen")
+            # Querying by device_id returns entries across BOTH old and rotated codes without orphaning
+            win_entries = asyncio.run(log.read_recent_async(device_id="win-1", limit=10))
+            self.assertEqual(len(win_entries), 2)
+            self.assertEqual(win_entries[0]["endpoint"], "POST /api/type")
+            self.assertEqual(win_entries[1]["endpoint"], "GET /api/screen")
 
-            b_entries = log.read_recent("CODEBBBB", limit=10)
-            self.assertEqual(len(b_entries), 1)
-            self.assertEqual(b_entries[0]["two_factor_decision"], "2fa_denied")
+            and_entries = log.read_recent(device_id="and-1", limit=10)
+            self.assertEqual(len(and_entries), 1)
+            self.assertEqual(and_entries[0]["two_factor_decision"], "2fa_denied")
 
-            # Raw agent code is never written in plaintext to audit.jsonl (hashed owner_hash)
-            disk_txt = p.read_text(encoding="utf-8")
-            self.assertNotIn("CODEAAAA", disk_txt)
-            self.assertNotIn("CODEBBBB", disk_txt)
+            # Trigger size-capped rotation keeping only backup_count=2 rotated files
+            for i in range(12):
+                log.append("CODENEWW", "win-1", "198.51.100.1", f"GET /api/poll/{i}", "rule_timed", agent_name="AgentA")
+            log.flush()
+            self.assertTrue((Path(td) / "audit.jsonl.1").exists(), "Expected rotated audit.jsonl.1")
+            self.assertTrue((Path(td) / "audit.jsonl.2").exists(), "Expected rotated audit.jsonl.2")
+            self.assertFalse((Path(td) / "audit.jsonl.3").exists(), "Must prune backups beyond backup_count")
+            # Raw agent code is never written in plaintext
+            for fp in [p, Path(td) / "audit.jsonl.1", Path(td) / "audit.jsonl.2"]:
+                txt = fp.read_text(encoding="utf-8")
+                self.assertNotIn("CODEAAAA", txt)
+                self.assertNotIn("CODENEWW", txt)
+
+    def test_device_hub_ignores_ws_2fa_mutations(self):
+        import device_hub as dh
+        import two_factor as tf
+
+        test_hub = dh.DeviceHub()
+        sess = dh.DeviceSession(
+            owner_code="WS2FA123",
+            device_id="dev-ws-2fa",
+            device_name="Phone",
+            websocket=None,  # type: ignore[arg-type]
+            two_factor_enabled=True,
+        )
+        tf.two_factor_manager.set_enabled("WS2FA123", True, device_id="dev-ws-2fa")
+        try:
+            test_hub.handle_incoming(sess, {"type": "hello", "device_name": "Phone", "two_factor_enabled": False})
+            self.assertTrue(tf.two_factor_manager.is_enabled("WS2FA123", "dev-ws-2fa"))
+            test_hub.handle_incoming(sess, {"type": "set_2fa", "enabled": False})
+            self.assertTrue(tf.two_factor_manager.is_enabled("WS2FA123", "dev-ws-2fa"))
+        finally:
+            tf.two_factor_manager.on_device_revoked("WS2FA123", "dev-ws-2fa")
 
     def test_self_updater_up_to_date_update_rollback_and_client_notify(self):
         import asyncio
@@ -551,29 +657,13 @@ class ServerUnitTests(unittest.TestCase):
                 await test_hub.register("AAAA1111", "dev-1", "Pixel", ws)
 
                 restarts = {"count": 0}
+                audit_entries: list[tuple[str, str, list[str], str]] = []
 
-                # 0. Verify safe defaults: OFF by default & require_signed_tag=True by default
+                # 0. Verify default is enabled (AUTO_UPDATE_ENABLED=1) and one-line switch disables it
                 default_updater = su.ServerAutoUpdater(server_dir=clone_dir / "server")
-                self.assertFalse(default_updater.enabled, "Auto-update MUST be opt-in (off by default)")
-                self.assertTrue(default_updater.require_signed_tag, "Auto-update MUST require signed tags by default")
-
-                # 0b. With require_signed_tag=True, an unsigned tag MUST be rejected!
-                git(seed_dir, "tag", "v9.9.9")
-                git(seed_dir, "push", "origin", "v9.9.9")
-                signed_updater = su.ServerAutoUpdater(
-                    server_dir=clone_dir / "server",
-                    enabled=True,
-                    require_signed_tag=True,
-                    tag_pattern="v*",
-                    install_deps=False,
-                    on_notify_clients=test_hub.notify_all_restarting,
-                    on_trigger_restart=lambda: restarts.__setitem__("count", restarts["count"] + 1),
-                )
-                r_unsig = await signed_updater.check_and_update(trigger_restart=True)
-                self.assertFalse(r_unsig["ok"])
-                self.assertFalse(r_unsig["updated"])
-                self.assertEqual(r_unsig["status"], "unsigned_tag_rejected")
-                self.assertEqual(restarts["count"], 0)
+                self.assertTrue(default_updater.enabled, "Auto-update must default to enabled (1)")
+                disabled_updater = su.ServerAutoUpdater(server_dir=clone_dir / "server", enabled=False)
+                self.assertFalse(disabled_updater.enabled, "One-line switch must disable auto-update")
 
                 updater = su.ServerAutoUpdater(
                     server_dir=clone_dir / "server",
@@ -581,10 +671,12 @@ class ServerUnitTests(unittest.TestCase):
                     interval_seconds=60,
                     remote="origin",
                     branch="main",
-                    require_signed_tag=False,
                     install_deps=False,
                     reconnect_delay_ms=1500,
+                    drain_timeout_seconds=2.0,
                     on_notify_clients=test_hub.notify_all_restarting,
+                    on_wait_for_drain=test_hub.wait_for_drain,
+                    on_audit_update=lambda c, s, files, v: audit_entries.append((c, s, files, v)),
                     on_trigger_restart=lambda: restarts.__setitem__("count", restarts["count"] + 1),
                 )
 
@@ -596,23 +688,52 @@ class ServerUnitTests(unittest.TestCase):
                 self.assertEqual(restarts["count"], 0)
                 self.assertEqual(len(ws.sent), 0)
 
-                # 2. Push valid commit -> pulls, notifies client with server_restarting + close(1012), triggers restart
-                (seed_dir / "server" / "main.py").write_text("VALUE = 2\n", encoding="utf-8")
+                # 2. Push valid commit while a command is in flight -> waits for drain BEFORE restarting!
+                (seed_dir / "server" / "main.py").write_text('APP_VERSION = "4.0.1"\nVALUE = 2\n', encoding="utf-8")
                 git(seed_dir, "add", "-A")
-                git(seed_dir, "commit", "-m", "v2")
+                git(seed_dir, "commit", "-m", "Add drain-safe auto-update")
                 git(seed_dir, "push", "origin", "main")
 
+                sess = test_hub.resolve_device("AAAA1111", "dev-1")
+                sess.active_commands = 1
+
+                async def finish_in_flight():
+                    await asyncio.sleep(0.25)
+                    self.assertEqual(restarts["count"], 0, "MUST NOT restart while a command is in flight")
+                    sess.active_commands = 0
+
+                drain_task = asyncio.create_task(finish_in_flight())
                 r1 = await updater.check_and_update(trigger_restart=True)
+                await drain_task
                 self.assertTrue(r1["ok"])
                 self.assertTrue(r1["updated"])
                 self.assertEqual(r1["status"], "updated_restarting")
+                self.assertEqual(r1["subject"], "Add drain-safe auto-update")
+                self.assertIn("server/main.py", r1["changed_files"])
+                self.assertEqual(r1["version"], "4.0.1")
                 self.assertEqual(r1["clients_notified"], 1)
                 self.assertEqual(restarts["count"], 1)
+                self.assertEqual(len(audit_entries), 1)
+                self.assertEqual(audit_entries[0][1], "Add drain-safe auto-update")
+                self.assertIn("server/main.py", audit_entries[0][2])
                 self.assertIn("VALUE = 2", (clone_dir / "server" / "main.py").read_text(encoding="utf-8"))
                 self.assertTrue((clone_dir / "server" / ".env").exists())
                 self.assertEqual(len(ws.sent), 1)
                 self.assertEqual(ws.sent[0]["type"], "server_restarting")
                 self.assertEqual(ws.closed[0], 1012)
+
+                # 2b. Simulate server restart: brand-new ServerAutoUpdater instance still finds persisted update notice!
+                post_restart_updater = su.ServerAutoUpdater(server_dir=clone_dir / "server")
+                notice = post_restart_updater.get_pending_update_notice("dev-1", current_version="4.0.1")
+                self.assertIsNotNone(notice)
+                assert notice is not None
+                self.assertEqual(notice["type"], "server_updated")
+                self.assertEqual(notice["version"], "4.0.1")
+                self.assertEqual(notice["summary"], "Add drain-safe auto-update")
+                post_restart_updater.mark_update_notice_delivered("dev-1")
+                self.assertIsNone(post_restart_updater.get_pending_update_notice("dev-1"))
+                # A second device still gets the notice once
+                self.assertIsNotNone(post_restart_updater.get_pending_update_notice("dev-2"))
 
                 # 3. Push broken Python syntax -> rolls back automatically and does NOT restart
                 (seed_dir / "server" / "main.py").write_text("def broken(:\n", encoding="utf-8")
@@ -627,7 +748,7 @@ class ServerUnitTests(unittest.TestCase):
                 self.assertEqual(restarts["count"], 1)
                 self.assertIn("VALUE = 2", (clone_dir / "server" / "main.py").read_text(encoding="utf-8"))
 
-                # 4. Dirty tracked working tree -> skips cleanly without overwriting local edit
+                # 4. Dirty tracked working tree -> refuses with reason and dirty file list without forcing
                 (seed_dir / "server" / "main.py").write_text("VALUE = 3\n", encoding="utf-8")
                 git(seed_dir, "add", "-A")
                 git(seed_dir, "commit", "-m", "v3")
@@ -637,6 +758,8 @@ class ServerUnitTests(unittest.TestCase):
                 r3 = await updater.check_and_update(trigger_restart=True)
                 self.assertFalse(r3["ok"])
                 self.assertEqual(r3["status"], "skipped_dirty_tree")
+                self.assertIn("dirty working tree", r3["error"].lower())
+                self.assertTrue(any("main.py" in f for f in r3.get("dirty_files", [])))
                 self.assertIn("VALUE = 999", (clone_dir / "server" / "main.py").read_text(encoding="utf-8"))
 
         asyncio.run(run_git_scenarios())
