@@ -1750,7 +1750,7 @@ async fn api_version(State(state): State<Arc<AppState>>) -> Response {
         }
     }
     Json(json!({
-        "version_code": 18,
+        "version_code": 19,
         "version_name": APP_VERSION,
         "apk_url": gh_apk_url,
         "notes": "Custroll for Android — updates are delivered via GitHub Releases.",
@@ -1797,7 +1797,7 @@ async fn api_windows_version(State(state): State<Arc<AppState>>) -> Response {
         }
     }
     Json(json!({
-        "version_code": 22,
+        "version_code": 23,
         "version_name": APP_VERSION,
         "exe_url": gh_exe_url,
         "notes": "Custroll for Windows — updates are delivered via GitHub Releases.",

@@ -1,6 +1,6 @@
 [package]
 name = "custroll-server"
-version = "4.0.0"
+version = "4.1.0"
 edition = "2021"
 description = "Custroll self-hosted AI bridge server (Rust / axum / tokio)"
 license = "GPL-3.0-only"

@@ -24,8 +24,8 @@ public static class BridgeConfig
 {
     public const string DefaultServerUrl = "";
     public const string GitHubRepo = "sheko404/custroll";
-    public const string AppVersion = "4.0.0";
-    public const long AppVersionCode = 22L;
+    public const string AppVersion = "4.1.0";
+    public const long AppVersionCode = 23L;
 
     private static readonly object FileLock = new();
     private static readonly string ConfigDir = Path.Combine(

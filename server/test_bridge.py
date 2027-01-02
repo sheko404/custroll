@@ -489,10 +489,10 @@ async def run_tests():
 
             # 6c. Auto-updater version endpoint & health version
             r_ver = await client.get("/api/version")
-            assert r_ver.status_code == 200 and r_ver.json()["version_code"] >= 18, r_ver.text
+            assert r_ver.status_code == 200 and r_ver.json()["version_code"] >= 19, r_ver.text
             r_hlth = await client.get("/health")
-            assert r_hlth.status_code == 200 and r_hlth.json()["version"] == "4.0.0", r_hlth.text
-            print("[PASS] Auto-updater /api/version & /health report v4.0.0 (version_code >= 18)")
+            assert r_hlth.status_code == 200 and r_hlth.json()["version"] == "4.1.0", r_hlth.text
+            print("[PASS] Auto-updater /api/version & /health report v4.1.0 (version_code >= 19)")
 
             # 6d. Exact bug-report tree_generation tests across ALL write endpoints!
             # Read /api/find to establish a known current generation (cur_gen == 2)
@@ -565,7 +565,7 @@ async def run_tests():
             # 6f. Proxy header support (X-Forwarded-Proto -> https in /agent-guide; X-Forwarded-For rate-limit isolation)
             r_guide = await client.get("/agent-guide", headers={**hdr_a, "X-Forwarded-Proto": "https"})
             assert r_guide.status_code == 200 and "Base URL: https://" in r_guide.text, r_guide.text[:300]
-            assert "Custroll v4.0.0" in r_guide.text and "/api/call" in r_guide.text
+            assert "Custroll v4.1.0" in r_guide.text and "/api/call" in r_guide.text
             print("[PASS] Proxy X-Forwarded-Proto respected in /agent-guide (https://)")
 
             # 6f-2. Four consecutive blank-area taps all report injected:true, delivered:true, changed:false, effect:no_change
