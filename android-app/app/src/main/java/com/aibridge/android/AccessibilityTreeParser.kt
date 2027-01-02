@@ -57,7 +57,8 @@ data class IndexedNode(
     val focused: Boolean,
     val isPassword: Boolean = false
 ) {
-    fun toJson(): JSONObject = JSONObject().apply {
+    fun toJson(hideSensitive: Boolean = BridgeConfig.hideSensitiveEnabled): JSONObject = JSONObject().apply {
+        val redactPwd = isPassword && hideSensitive
         put("id", id)
         put("key", key)
         put("window_id", windowId)
@@ -65,8 +66,8 @@ data class IndexedNode(
         put("package", packageName)
         put("layer", layer)
         put("role", role)
-        put("text", if (isPassword) AccessibilityTreeParser.PASSWORD_PLACEHOLDER else text)
-        put("text_length", if (isPassword) 0 else textLength)
+        put("text", if (redactPwd) AccessibilityTreeParser.PASSWORD_PLACEHOLDER else text)
+        put("text_length", if (redactPwd) 0 else textLength)
         put("desc", desc)
         if (isPassword) put("is_password", true)
         if (hint.isNotEmpty()) put("hint", hint)
@@ -184,7 +185,8 @@ object AccessibilityTreeParser {
         screenH: Int,
         full: Boolean = false,
         filter: String = "",
-        excludePackages: Set<String> = emptySet()
+        excludePackages: Set<String> = emptySet(),
+        hideSensitive: Boolean = BridgeConfig.hideSensitiveEnabled
     ): ScreenSnapshot {
         val summaries = mutableListOf<WindowSummary>()
         val outNodes = mutableListOf<IndexedNode>()
@@ -224,8 +226,8 @@ object AccessibilityTreeParser {
             detectedFgPkg = fallbackRoot.packageName?.toString() ?: "unknown"
         }
 
-        // Pause tree reads while a password manager or system credential prompt is in front
-        if (isSensitiveForeground(detectedFgPkg, detectedFgTitle)) {
+        // Pause tree reads while a password manager or system credential prompt is in front (when hideSensitive is on)
+        if (hideSensitive && isSensitiveForeground(detectedFgPkg, detectedFgTitle)) {
             val reason = "Tree reads paused while password manager or credential prompt ($detectedFgPkg) is in front."
             return ScreenSnapshot(
                 foregroundPackage = detectedFgPkg,
@@ -297,7 +299,8 @@ object AccessibilityTreeParser {
                         out = outNodes,
                         counter = counter,
                         path = "0",
-                        depth = 0
+                        depth = 0,
+                        hideSensitive = hideSensitive
                     )
                 } finally {
                     root.recycle()
@@ -339,7 +342,8 @@ object AccessibilityTreeParser {
                 out = outNodes,
                 counter = counter,
                 path = "0",
-                depth = 0
+                depth = 0,
+                hideSensitive = hideSensitive
             )
         }
 
@@ -391,7 +395,8 @@ object AccessibilityTreeParser {
         out: MutableList<IndexedNode>,
         counter: IntArray,
         path: String,
-        depth: Int
+        depth: Int,
+        hideSensitive: Boolean = true
     ) {
         if (depth > 45 || out.size >= 400) return
         if (!node.isVisibleToUser) return
@@ -403,7 +408,8 @@ object AccessibilityTreeParser {
             rect.left < screenW && rect.top < screenH
 
         val isPwd = node.isPassword
-        val rawText = if (isPwd) PASSWORD_PLACEHOLDER else readRealText(node).first
+        val maskPwd = isPwd && hideSensitive
+        val rawText = if (maskPwd) PASSWORD_PLACEHOLDER else readRealText(node).first
         val rawDesc = cleanText(node.contentDescription)
         val hint = cleanText(node.hintText)
         val viewId = node.viewIdResourceName?.substringAfterLast("/") ?: ""
@@ -473,8 +479,8 @@ object AccessibilityTreeParser {
                             packageName = pkg,
                             layer = layer,
                             role = cls,
-                            text = if (isPwd) PASSWORD_PLACEHOLDER else rawText.take(maxTextLen),
-                            textLength = if (isPwd) 0 else rawText.length,
+                            text = if (maskPwd) PASSWORD_PLACEHOLDER else rawText.take(maxTextLen),
+                            textLength = if (maskPwd) 0 else rawText.length,
                             desc = rawDesc.take(maxTextLen),
                             hint = hint.take(200),
                             viewId = viewId,
@@ -504,7 +510,7 @@ object AccessibilityTreeParser {
                     child, windowId, windowType, pkg, layer, screenW, screenH,
                     maxTextLen, filterMode, skipOutput, isFgAppWindow, seenBoundsKeys,
                     keyOccurrences, hashParts, appHashParts, pkgHashParts, out, counter,
-                    "$path.$i", depth + 1
+                    "$path.$i", depth + 1, hideSensitive
                 )
             } finally {
                 child.recycle()

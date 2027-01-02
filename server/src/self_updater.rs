@@ -174,6 +174,56 @@ struct UpdaterState {
     restart_dispatched: bool,
 }
 
+fn env_bool_from_file_or_env(server_dir: &Path, name: &str, default: bool) -> bool {
+    let env_path = server_dir.join(".env");
+    if let Ok(content) = fs::read_to_string(&env_path) {
+        let prefix = format!("{name}=");
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some(val) = trimmed.strip_prefix(&prefix) {
+                let clean = val.trim().trim_matches('"').trim_matches('\'');
+                return !matches!(
+                    clean.to_lowercase().as_str(),
+                    "0" | "false" | "no" | "off" | ""
+                );
+            }
+        }
+    }
+    env_bool(name, default)
+}
+
+fn upsert_env_var_in_file(env_path: &Path, key: &str, value: &str) -> bool {
+    let prefix = format!("{key}=");
+    let new_line = format!("{key}={value}");
+    let new_content = if env_path.exists() {
+        match fs::read_to_string(env_path) {
+            Ok(content) => {
+                let mut replaced = false;
+                let mut out_lines = Vec::new();
+                for ln in content.lines() {
+                    if ln.trim_start().starts_with(&prefix) {
+                        out_lines.push(new_line.clone());
+                        replaced = true;
+                    } else {
+                        out_lines.push(ln.to_string());
+                    }
+                }
+                if !replaced {
+                    out_lines.push(new_line);
+                }
+                format!("{}\n", out_lines.join("\n"))
+            }
+            Err(_) => return false,
+        }
+    } else {
+        format!("{new_line}\n")
+    };
+    atomic_write_string_0600(env_path, &new_content).is_ok()
+}
+
 pub struct ServerAutoUpdater {
     pub server_dir: PathBuf,
     pub notice_path: PathBuf,
@@ -181,7 +231,7 @@ pub struct ServerAutoUpdater {
     pub bad_commits_path: PathBuf,
     pub boot_sentinel_path: PathBuf,
     pub stop_marker_path: PathBuf,
-    pub enabled: bool,
+    enabled: AtomicBool,
     pub interval_seconds: u64,
     pub remote: String,
     pub branch: String,
@@ -207,7 +257,7 @@ pub struct ServerAutoUpdater {
 
 impl ServerAutoUpdater {
     pub fn from_env(server_dir: PathBuf) -> Self {
-        let enabled = env_bool("AUTO_UPDATE_ENABLED", true);
+        let enabled = env_bool_from_file_or_env(&server_dir, "AUTO_UPDATE_ENABLED", true);
         let interval_seconds = std::env::var("AUTO_UPDATE_INTERVAL_SECONDS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -260,7 +310,7 @@ impl ServerAutoUpdater {
             boot_sentinel_path: server_dir.join("boot_sentinel.json"),
             stop_marker_path: server_dir.join("stop_requested.marker"),
             server_dir,
-            enabled,
+            enabled: AtomicBool::new(enabled),
             interval_seconds,
             remote,
             branch,
@@ -296,7 +346,7 @@ impl ServerAutoUpdater {
         skip_build: bool,
     ) -> Self {
         let mut s = Self::from_env(server_dir);
-        s.enabled = enabled;
+        s.enabled.store(enabled, Ordering::SeqCst);
         s.interval_seconds = 5;
         s.drain_timeout_seconds = drain_timeout_seconds.max(0.05);
         s.health_check_timeout_seconds = health_check_timeout_seconds.max(0.1);
@@ -352,8 +402,44 @@ impl ServerAutoUpdater {
         format!("http://127.0.0.1:{}/health", self.detect_bound_port())
     }
 
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::SeqCst)
+    }
+
+    /// Toggles server auto-update at runtime AND persists `AUTO_UPDATE_ENABLED=1|0`
+    /// into `server/.env` so nobody has to edit the file manually.
+    pub fn set_enabled(self: &Arc<Self>, enabled: bool) -> bool {
+        self.enabled.store(enabled, Ordering::SeqCst);
+        let env_val = if enabled { "1" } else { "0" };
+        std::env::set_var("AUTO_UPDATE_ENABLED", env_val);
+        let env_updated = upsert_env_var_in_file(
+            &self.server_dir.join(".env"),
+            "AUTO_UPDATE_ENABLED",
+            env_val,
+        );
+        if enabled {
+            {
+                let mut st = lock_unpoisoned(&self.state);
+                if st.last_status == "disabled" {
+                    st.last_status = "idle".to_string();
+                }
+            }
+            if tokio::runtime::Handle::try_current().is_ok() {
+                self.start();
+            }
+        } else {
+            self.stopped.store(true, Ordering::SeqCst);
+            self.stop_notify.notify_waiters();
+            if let Some(h) = lock_unpoisoned(&self.loop_task).take() {
+                h.abort();
+            }
+            lock_unpoisoned(&self.state).last_status = "disabled".to_string();
+        }
+        env_updated
+    }
+
     pub fn is_healthy(&self) -> (bool, String) {
-        if !self.enabled {
+        if !self.is_enabled() {
             return (true, "disabled".to_string());
         }
         let guard = lock_unpoisoned(&self.loop_task);
@@ -368,7 +454,7 @@ impl ServerAutoUpdater {
         let st = lock_unpoisoned(&self.state);
         let short_commit = safe_prefix(&st.current_commit, 12).to_string();
         json!({
-            "enabled": self.enabled,
+            "enabled": self.is_enabled(),
             "pid": std::process::id(),
             "bound_port": self.detect_bound_port(),
             "health_check_url": self.resolve_health_check_url(),
@@ -1398,7 +1484,7 @@ impl ServerAutoUpdater {
                 }));
             }
         }
-        if !self.enabled {
+        if !self.is_enabled() {
             lock_unpoisoned(&self.state).last_status = "disabled".to_string();
             return;
         }
@@ -1415,7 +1501,7 @@ impl ServerAutoUpdater {
                 _ = this.stop_notify.notified() => return,
                 _ = tokio::time::sleep(Duration::from_secs(initial_delay)) => {}
             }
-            while !this.stopped.load(Ordering::SeqCst) {
+            while !this.stopped.load(Ordering::SeqCst) && this.is_enabled() {
                 let _ = this.check_and_update(true).await;
                 if lock_unpoisoned(&this.state).restart_pending {
                     return;

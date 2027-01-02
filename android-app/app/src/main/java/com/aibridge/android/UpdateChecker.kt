@@ -7,9 +7,11 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import androidx.core.app.NotificationCompat
+import androidx.core.content.FileProvider
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import java.io.File
 
 data class UpdateInfo(
     val versionCode: Long,
@@ -170,12 +172,48 @@ object UpdateChecker {
     }
 
     fun checkAndNotify(context: Context): UpdateInfo? {
+        if (!BridgeConfig.isAutoUpdateEnabled(context)) return null
         val info = checkForUpdate(context) ?: return null
         if (info.versionCode != lastNotifiedVersionCode) {
             lastNotifiedVersionCode = info.versionCode
             showUpdateNotification(context, info)
         }
         return info
+    }
+
+    /** Downloads the APK into cache and returns a ready-to-launch package installer Intent, or null on failure. */
+    fun downloadApkForInstall(context: Context, info: UpdateInfo): Intent? {
+        return try {
+            val req = Request.Builder()
+                .url(info.apkUrl)
+                .header("User-Agent", USER_AGENT)
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val body = resp.body ?: return null
+                val outDir = File(context.cacheDir, "updates").apply { mkdirs() }
+                val apkFile = File(outDir, "custroll-update.apk")
+                body.byteStream().use { input ->
+                    apkFile.outputStream().use { output ->
+                        val buf = ByteArray(16 * 1024)
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read == -1) break
+                            output.write(buf, 0, read)
+                        }
+                    }
+                }
+                if (apkFile.length() < 1024L) return null
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
+                Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun showUpdateNotification(context: Context, info: UpdateInfo) {

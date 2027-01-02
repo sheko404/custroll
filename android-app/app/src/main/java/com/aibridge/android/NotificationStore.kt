@@ -24,6 +24,9 @@ object NotificationStore {
     private const val MAX_NOTIFICATIONS = 100
     private const val MAX_TOASTS = 50
 
+    @Volatile
+    var hideSensitive: Boolean = true
+
     private val OTP_KEYWORD_REGEX = Regex(
         "(?i)\\b(otp|one[-\\s]?time|verification\\s+code|verify\\s+code|security\\s+code|login\\s+code|sign[-\\s]?in\\s+code|passcode|auth(?:entication)?\\s+code|2fa|mfa|confirm(?:ation)?\\s+code|pin\\s+code|secret\\s+code)\\b|رمز\\s*التحقق|كود\\s*التحقق|رمز\\s*التأكيد"
     )
@@ -53,9 +56,11 @@ object NotificationStore {
     fun recordToast(
         packageName: String,
         text: String,
-        timestampMs: Long = System.currentTimeMillis()
+        timestampMs: Long = System.currentTimeMillis(),
+        hideSensitive: Boolean = NotificationStore.hideSensitive
     ): CapturedNotice? {
-        val cleaned = redactOtpText(packageName, text.trim())
+        val raw = text.trim()
+        val cleaned = if (hideSensitive) redactOtpText(packageName, raw) else raw
         if (cleaned.isEmpty()) return null
         val rec = CapturedNotice(
             id = idSeq.incrementAndGet(),
@@ -81,16 +86,17 @@ object NotificationStore {
         timestampMs: Long = System.currentTimeMillis(),
         source: String = "accessibility_events",
         key: String = "",
-        ongoing: Boolean = false
+        ongoing: Boolean = false,
+        hideSensitive: Boolean = NotificationStore.hideSensitive
     ): CapturedNotice? {
         val rawTitle = title.trim()
         val rawText = text.trim()
         val rawSub = subText.trim()
         if (rawTitle.isEmpty() && rawText.isEmpty() && rawSub.isEmpty()) return null
         val combined = "$rawTitle $rawText $rawSub"
-        val cleanTitle = if (isOtpLike(packageName, rawTitle)) OTP_PLACEHOLDER else rawTitle
-        val cleanText = redactOtpText(packageName, rawText, combined)
-        val cleanSub = redactOtpText(packageName, rawSub, combined)
+        val cleanTitle = if (hideSensitive && isOtpLike(packageName, rawTitle)) OTP_PLACEHOLDER else rawTitle
+        val cleanText = if (hideSensitive) redactOtpText(packageName, rawText, combined) else rawText
+        val cleanSub = if (hideSensitive) redactOtpText(packageName, rawSub, combined) else rawSub
         val rec = CapturedNotice(
             id = idSeq.incrementAndGet(),
             kind = "notification",
@@ -138,15 +144,36 @@ object NotificationStore {
         return true
     }
 
+    private fun sanitizeForQuery(rec: CapturedNotice, hideSensitive: Boolean): CapturedNotice {
+        if (!hideSensitive) return rec
+        if (rec.kind == "toast") {
+            val cleaned = redactOtpText(rec.packageName, rec.text)
+            return if (cleaned == rec.text) rec else rec.copy(text = cleaned)
+        }
+        val combined = "${rec.title} ${rec.text} ${rec.subText}"
+        val ct = if (isOtpLike(rec.packageName, rec.title)) OTP_PLACEHOLDER else rec.title
+        val cx = redactOtpText(rec.packageName, rec.text, combined)
+        val cs = redactOtpText(rec.packageName, rec.subText, combined)
+        return if (ct == rec.title && cx == rec.text && cs == rec.subText) {
+            rec
+        } else {
+            rec.copy(title = ct, text = cx, subText = cs)
+        }
+    }
+
     fun queryToasts(
         sinceMs: Long = 0L,
         pkgFilter: String = "",
         query: String = "",
-        limit: Int = 50
+        limit: Int = 50,
+        hideSensitive: Boolean = NotificationStore.hideSensitive
     ): List<CapturedNotice> {
         val capped = limit.coerceIn(1, MAX_TOASTS)
         synchronized(lock) {
-            return toasts.filter { matchesFilter(it, sinceMs, pkgFilter, query) }.take(capped)
+            return toasts
+                .map { sanitizeForQuery(it, hideSensitive) }
+                .filter { matchesFilter(it, sinceMs, pkgFilter, query) }
+                .take(capped)
         }
     }
 
@@ -154,11 +181,15 @@ object NotificationStore {
         sinceMs: Long = 0L,
         pkgFilter: String = "",
         query: String = "",
-        limit: Int = 50
+        limit: Int = 50,
+        hideSensitive: Boolean = NotificationStore.hideSensitive
     ): List<CapturedNotice> {
         val capped = limit.coerceIn(1, MAX_NOTIFICATIONS)
         synchronized(lock) {
-            return notifications.filter { matchesFilter(it, sinceMs, pkgFilter, query) }.take(capped)
+            return notifications
+                .map { sanitizeForQuery(it, hideSensitive) }
+                .filter { matchesFilter(it, sinceMs, pkgFilter, query) }
+                .take(capped)
         }
     }
 
@@ -167,17 +198,19 @@ object NotificationStore {
         sinceMs: Long = 0L,
         pkgFilter: String = "",
         query: String = "",
-        limit: Int = 50
+        limit: Int = 50,
+        hideSensitive: Boolean = NotificationStore.hideSensitive
     ): List<CapturedNotice> {
         val capped = limit.coerceIn(1, MAX_NOTIFICATIONS)
         val seen = HashSet<String>()
         val combined = mutableListOf<CapturedNotice>()
-        for (a in active) {
+        for (rawA in active) {
+            val a = sanitizeForQuery(rawA, hideSensitive)
             if (!matchesFilter(a, sinceMs, pkgFilter, query)) continue
             val sig = if (a.key.isNotEmpty()) a.key else "${a.packageName}|${a.title}|${a.text}"
             if (seen.add(sig)) combined.add(a)
         }
-        val recent = queryNotifications(sinceMs, pkgFilter, query, MAX_NOTIFICATIONS)
+        val recent = queryNotifications(sinceMs, pkgFilter, query, MAX_NOTIFICATIONS, hideSensitive)
         for (r in recent) {
             val sig = if (r.key.isNotEmpty()) r.key else "${r.packageName}|${r.title}|${r.text}"
             if (seen.add(sig)) combined.add(r)

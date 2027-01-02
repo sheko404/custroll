@@ -279,6 +279,27 @@ impl DeviceHub {
         }
     }
 
+    pub async fn broadcast_all(&self, payload: &Value) {
+        let sessions: Vec<Arc<DeviceSession>> = {
+            let map = self.devices.lock().await;
+            map.values().cloned().collect()
+        };
+        for sess in sessions {
+            let _ = sess.send_json(payload);
+        }
+    }
+
+    pub async fn send_to_device(&self, owner_code: &str, device_id: &str, payload: &Value) {
+        let target = {
+            let map = self.devices.lock().await;
+            map.get(&(owner_code.to_string(), device_id.to_string()))
+                .cloned()
+        };
+        if let Some(sess) = target {
+            let _ = sess.send_json(payload);
+        }
+    }
+
     pub async fn total_connected(&self) -> usize {
         self.devices.lock().await.len()
     }

@@ -1,6 +1,7 @@
 //! All HTTP REST, WebSocket (/ws/device), HTML UI (/, /control), /agent-guide,
 //! /health, auto-update, and Streamable HTTP MCP (/mcp) routes for Custroll.
 
+use crate::app_settings;
 use crate::auth::{VerifiedDevice, WS_TICKET_TTL_SECONDS};
 use crate::boot_sentinel;
 use crate::call_scheduler::{parse_schedule_delay, ScheduleCallArgs};
@@ -491,14 +492,54 @@ pub fn structured_error_response(res: &Value) -> Response {
     (status, Json(body)).into_response()
 }
 
+async fn resolve_effective_hide_sensitive(
+    state: &AppState,
+    owner_code: &str,
+    device_id: Option<&str>,
+) -> bool {
+    let resolved_dev = if let Some(td) = device_id.filter(|s| !s.is_empty()) {
+        td.to_string()
+    } else if let Ok(s) = state.hub.resolve_session_handle(owner_code, None).await {
+        s.device_id
+    } else {
+        state.code_store.get_device_id_for_code(owner_code)
+    };
+    state.app_settings.is_hide_sensitive(&resolved_dev)
+}
+
+fn is_sensitive_aware_command(command: &str) -> bool {
+    matches!(
+        command,
+        "screen"
+            | "get_tree"
+            | "find"
+            | "state"
+            | "screenshot"
+            | "notifications"
+            | "toasts"
+            | "wait"
+            | "scroll_until"
+    )
+}
+
 async fn run_device_cmd(
     state: &Arc<AppState>,
     auth: &AgentAuth,
     command: &str,
-    params: Value,
+    mut params: Value,
     device_id: Option<&str>,
     timeout: f64,
 ) -> Result<Value, Response> {
+    let hide_sensitive = if is_sensitive_aware_command(command) {
+        let hs = resolve_effective_hide_sensitive(state, &auth.owner_code, device_id).await;
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert("hide_sensitive".to_string(), json!(hs));
+        }
+        Some(hs)
+    } else {
+        None
+    };
+
     let res = state
         .hub
         .send_command(
@@ -512,7 +553,10 @@ async fn run_device_cmd(
         )
         .await;
     match res {
-        Ok(val) => {
+        Ok(mut val) => {
+            if let Some(hs) = hide_sensitive {
+                app_settings::sanitize_device_response(command, &mut val, hs);
+            }
             if !val.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
                 Err(apply_2fa_headers(
                     structured_error_response(&val),
@@ -608,7 +652,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/pairing/rotate", post(api_rotate_pairing))
         .route("/api/codes/new", post(api_new_code))
         .route("/api/codes/rotate", post(api_rotate_code))
-        // 2FA (device-only) & Audit
+        // 2FA & App Settings (device-only) & Audit
+        .route("/api/settings", get(api_get_app_settings).post(api_set_app_settings))
         .route("/api/2fa/settings", get(api_get_2fa_settings).post(api_set_2fa_settings))
         .route("/api/2fa/respond", post(api_respond_2fa))
         .route("/api/2fa/rules/*rule_key", delete(api_revoke_single_2fa_rule))
@@ -986,6 +1031,7 @@ async fn api_revoke_device(
     state
         .two_factor
         .on_device_revoked(&revoked.owner_code, &device_id);
+    state.app_settings.on_device_revoked(&device_id);
     if !revoked.owner_code.is_empty() {
         state
             .hub
@@ -1178,6 +1224,118 @@ async fn api_rotate_code(
         None,
     );
     Json(json!({"old_code": old_code, "code": new_code, "revoked": true})).into_response()
+}
+
+#[derive(Deserialize)]
+struct AppSettingsReq {
+    #[serde(default)]
+    auto_update_enabled: Option<bool>,
+    #[serde(default)]
+    hide_sensitive: Option<bool>,
+}
+
+async fn api_get_app_settings(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let dev = match require_device_cred(&state, peer, &headers) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    Json(json!({
+        "ok": true,
+        "device_id": dev.device_id,
+        "auto_update_enabled": state.updater.is_enabled(),
+        "hide_sensitive": state.app_settings.is_hide_sensitive(&dev.device_id),
+    }))
+    .into_response()
+}
+
+async fn api_set_app_settings(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<AppSettingsReq>,
+) -> Response {
+    let dev = match require_device_cred(&state, peer, &headers) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let ip = client_ip_from(peer, &headers);
+    let actor = if dev.label.is_empty() {
+        dev.device_id.clone()
+    } else {
+        dev.label.clone()
+    };
+
+    if let Some(auto_upd) = req.auto_update_enabled {
+        let updater = Arc::clone(&state.updater);
+        let _ = tokio::task::spawn_blocking(move || updater.set_enabled(auto_upd)).await;
+        state.audit_log.append(
+            &dev.owner_code,
+            &dev.device_id,
+            &ip,
+            "POST /api/settings",
+            if auto_upd {
+                "auto_update_enabled"
+            } else {
+                "auto_update_disabled"
+            },
+            &actor,
+            200,
+            Some(json!({"auto_update_enabled": auto_upd})),
+        );
+        state
+            .hub
+            .broadcast_all(&json!({
+                "type": "settings_updated",
+                "auto_update_enabled": auto_upd,
+            }))
+            .await;
+    }
+
+    if let Some(hide_sens) = req.hide_sensitive {
+        let settings = Arc::clone(&state.app_settings);
+        let did_clone = dev.device_id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            settings.set_hide_sensitive(&did_clone, hide_sens);
+        })
+        .await;
+        state.audit_log.append(
+            &dev.owner_code,
+            &dev.device_id,
+            &ip,
+            "POST /api/settings",
+            if hide_sens {
+                "hide_sensitive_enabled"
+            } else {
+                "hide_sensitive_disabled"
+            },
+            &actor,
+            200,
+            Some(json!({"hide_sensitive": hide_sens})),
+        );
+        state
+            .hub
+            .send_to_device(
+                &dev.owner_code,
+                &dev.device_id,
+                &json!({
+                    "type": "settings_updated",
+                    "hide_sensitive": hide_sens,
+                }),
+            )
+            .await;
+    }
+
+    Json(json!({
+        "ok": true,
+        "device_id": dev.device_id,
+        "auto_update_enabled": state.updater.is_enabled(),
+        "hide_sensitive": state.app_settings.is_hide_sensitive(&dev.device_id),
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]

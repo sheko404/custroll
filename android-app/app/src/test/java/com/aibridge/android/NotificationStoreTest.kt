@@ -10,6 +10,7 @@ class NotificationStoreTest {
 
     @Before
     fun setUp() {
+        NotificationStore.hideSensitive = true
         NotificationStore.clearAll()
     }
 
@@ -120,5 +121,25 @@ class NotificationStoreTest {
         assertEquals("Live", merged[0].title)
         assertEquals("Same", merged[1].title)
         assertEquals("Old", merged[2].title)
+    }
+
+    @Test
+    fun hideSensitiveToggle_allowsOtpWhenOff_andRedactsWhenOn() {
+        val rawOtp = NotificationStore.recordNotification(
+            packageName = "com.google.android.apps.messaging",
+            title = "Bank",
+            text = "Your OTP code is 773311",
+            timestampMs = 8000L,
+            key = "k_toggle",
+            hideSensitive = false
+        )
+        assertNotNull(rawOtp)
+        assertEquals("Your OTP code is 773311", rawOtp!!.text)
+        assertEquals(1, NotificationStore.queryNotifications(query = "773311", hideSensitive = false).size)
+        assertEquals(0, NotificationStore.queryNotifications(query = "773311", hideSensitive = true).size)
+        assertEquals(
+            NotificationStore.OTP_PLACEHOLDER,
+            NotificationStore.queryNotifications(hideSensitive = true).first().text
+        )
     }
 }

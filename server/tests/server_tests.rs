@@ -1048,3 +1048,246 @@ async fn test_scheduled_calls_and_geo_cache_caps() {
     assert_eq!(tf.geo_cache_len(), 1);
     assert_eq!(tf.geo_cache_get("5.5.5.5").as_deref(), Some("Fresh"));
 }
+
+#[tokio::test]
+async fn test_app_settings_auto_update_and_hide_sensitive() {
+    use custroll_server::self_updater::ServerAutoUpdater;
+    use tokio::sync::{mpsc, watch};
+
+    struct EnvReset(&'static str);
+    impl Drop for EnvReset {
+        fn drop(&mut self) {
+            std::env::remove_var(self.0);
+        }
+    }
+    std::env::remove_var("AUTO_UPDATE_ENABLED");
+    let _guard = EnvReset("AUTO_UPDATE_ENABLED");
+
+    let tmp = TempDir::new().unwrap();
+    let (base, state, handle) = spawn_test_server(tmp.path()).await;
+    let client = reqwest::Client::new();
+
+    // Pair a device
+    let paired: Value = client
+        .post(format!("{base}/api/devices/pair"))
+        .header("X-Custroll-Pairing-Secret", "cpair_rust_unit_secret_12345")
+        .json(&json!({"label": "SettingsPhone", "device_id": "dev-settings"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code = paired["code"].as_str().unwrap().to_string();
+    let secret = paired["device_secret"].as_str().unwrap().to_string();
+
+    // Disable 2FA for direct agent request testing
+    assert_eq!(
+        client
+            .post(format!("{base}/api/2fa/settings"))
+            .header("X-Custroll-Device-Secret", &secret)
+            .json(&json!({"enabled": false}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // 1. Agent code MUST NOT read or modify /api/settings
+    assert_eq!(
+        client
+            .get(format!("{base}/api/settings"))
+            .header("Authorization", format!("Bearer {code}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/settings"))
+            .header("Authorization", format!("Bearer {code}"))
+            .json(&json!({"auto_update_enabled": false, "hide_sensitive": false}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // 2. Verify fresh default (no env override): auto_update_enabled is true by default
+    let fresh_dir = TempDir::new().unwrap();
+    std::env::remove_var("AUTO_UPDATE_ENABLED");
+    assert!(
+        ServerAutoUpdater::from_env(fresh_dir.path().to_path_buf()).is_enabled(),
+        "Fresh server without AUTO_UPDATE_ENABLED env must default to auto_update_enabled=true"
+    );
+
+    // spawn_test_server sets AUTO_UPDATE_ENABLED=0, while hide_sensitive defaults to true
+    let def_res: Value = client
+        .get(format!("{base}/api/settings"))
+        .header("X-Custroll-Device-Secret", &secret)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(def_res["auto_update_enabled"], false);
+    assert_eq!(def_res["hide_sensitive"], true);
+
+    // 3. Turning auto_update_enabled ON writes AUTO_UPDATE_ENABLED=1 to .env and starts updater
+    let on_res: Value = client
+        .post(format!("{base}/api/settings"))
+        .header("X-Custroll-Device-Secret", &secret)
+        .json(&json!({"auto_update_enabled": true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(on_res["auto_update_enabled"], true);
+    assert_eq!(on_res["hide_sensitive"], true);
+    let env_txt_on = fs::read_to_string(tmp.path().join(".env")).unwrap();
+    assert!(env_txt_on.contains("AUTO_UPDATE_ENABLED=1"), "Expected AUTO_UPDATE_ENABLED=1 in .env, got: {env_txt_on}");
+    let reloaded_on = ServerAutoUpdater::from_env(tmp.path().to_path_buf());
+    assert!(reloaded_on.is_enabled(), "Reloaded updater must respect AUTO_UPDATE_ENABLED=1 from .env");
+
+    // 4. Turning auto_update_enabled OFF writes AUTO_UPDATE_ENABLED=0 to .env and stops updater
+    let off_res: Value = client
+        .post(format!("{base}/api/settings"))
+        .header("X-Custroll-Device-Secret", &secret)
+        .json(&json!({"auto_update_enabled": false}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(off_res["auto_update_enabled"], false);
+    let env_txt_off = fs::read_to_string(tmp.path().join(".env")).unwrap();
+    assert!(env_txt_off.contains("AUTO_UPDATE_ENABLED=0"), "Expected AUTO_UPDATE_ENABLED=0 in .env, got: {env_txt_off}");
+    let reloaded_off = ServerAutoUpdater::from_env(tmp.path().to_path_buf());
+    assert!(!reloaded_off.is_enabled(), "Reloaded updater must respect AUTO_UPDATE_ENABLED=0 from .env");
+
+    // 5. Register a mock device that returns password & OTP text and echoes hide_sensitive param
+    let (tx, mut rx) = mpsc::channel(32);
+    let (disc_tx, _disc_rx) = watch::channel(false);
+    let sess = state
+        .hub
+        .register(&code, "dev-settings", "SettingsPhone", tx, disc_tx, false, "15", 1080, 2400)
+        .await;
+    let hub_ref = Arc::clone(&state.hub);
+    let tf_ref = Arc::clone(&state.two_factor);
+    let mock_dev = tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            if let axum::extract::ws::Message::Text(txt) = msg {
+                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                    if v.get("type").and_then(|t| t.as_str()) == Some("command") {
+                        let id = v["id"].as_str().unwrap_or("").to_string();
+                        let cmd = v["command"].as_str().unwrap_or("");
+                        let hs = v["params"]["hide_sensitive"].as_bool().unwrap_or(true);
+                        let resp = match cmd {
+                            "screen" => json!({
+                                "id": id,
+                                "ok": true,
+                                "data": {
+                                    "received_hide_sensitive": hs,
+                                    "nodes": [{
+                                        "id": 1,
+                                        "role": "EditText",
+                                        "text": "MySuperSecret99",
+                                        "text_length": 15,
+                                        "is_password": true
+                                    }]
+                                }
+                            }),
+                            "notifications" => json!({
+                                "id": id,
+                                "ok": true,
+                                "data": {
+                                    "received_hide_sensitive": hs,
+                                    "notifications": [{
+                                        "package": "com.bank.sms",
+                                        "title": "Bank",
+                                        "text": "Your verification code is 849201"
+                                    }]
+                                }
+                            }),
+                            _ => json!({"id": id, "ok": true, "data": {}}),
+                        };
+                        hub_ref.handle_incoming(&sess, resp, &tf_ref);
+                    }
+                }
+            }
+        }
+    });
+
+    // With hide_sensitive ON (default): server forwards hide_sensitive=true AND redacts password + OTP
+    let scr_on: Value = client
+        .get(format!("{base}/api/screen?format=json"))
+        .header("Authorization", format!("Bearer {code}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(scr_on["data"]["received_hide_sensitive"], true);
+    assert_eq!(scr_on["data"]["nodes"][0]["text"], "[PASSWORD_REDACTED]");
+
+    let notif_on: Value = client
+        .get(format!("{base}/api/notifications"))
+        .header("Authorization", format!("Bearer {code}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(notif_on["data"]["received_hide_sensitive"], true);
+    assert_eq!(notif_on["data"]["notifications"][0]["text"], "[OTP_REDACTED]");
+
+    // Turn hide_sensitive OFF via /api/settings -> server forwards hide_sensitive=false AND passes real text
+    let hs_off: Value = client
+        .post(format!("{base}/api/settings"))
+        .header("X-Custroll-Device-Secret", &secret)
+        .json(&json!({"hide_sensitive": false}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hs_off["hide_sensitive"], false);
+
+    let scr_off: Value = client
+        .get(format!("{base}/api/screen?format=json"))
+        .header("Authorization", format!("Bearer {code}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(scr_off["data"]["received_hide_sensitive"], false);
+    assert_eq!(scr_off["data"]["nodes"][0]["text"], "MySuperSecret99");
+
+    let notif_off: Value = client
+        .get(format!("{base}/api/notifications"))
+        .header("Authorization", format!("Bearer {code}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(notif_off["data"]["received_hide_sensitive"], false);
+    assert_eq!(notif_off["data"]["notifications"][0]["text"], "Your verification code is 849201");
+
+    mock_dev.abort();
+    handle.abort();
+}

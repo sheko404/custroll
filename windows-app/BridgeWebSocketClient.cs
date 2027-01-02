@@ -189,6 +189,7 @@ public sealed class BridgeWebSocketClient : IDisposable
                     ["screen_height"] = h
                 };
                 await SendJsonAsync(ws, hello.ToJsonString(), ct);
+                _ = AppSettingsManager.FetchSettingsAsync();
 
                 await ReceiveLoopAsync(ws, ct);
             }
@@ -321,6 +322,20 @@ public sealed class BridgeWebSocketClient : IDisposable
             {
                 var cid = root.TryGetProperty("challenge_id", out var cidEl) ? cidEl.GetString() ?? "" : "";
                 TwoFactorManager.HandleIncomingCancel(cid);
+                return;
+            }
+            if (type == "settings_updated")
+            {
+                if (root.TryGetProperty("auto_update_enabled", out var aEl) &&
+                    (aEl.ValueKind == JsonValueKind.True || aEl.ValueKind == JsonValueKind.False))
+                {
+                    BridgeConfig.SetAutoUpdateEnabled(aEl.GetBoolean());
+                }
+                if (root.TryGetProperty("hide_sensitive", out var hEl) &&
+                    (hEl.ValueKind == JsonValueKind.True || hEl.ValueKind == JsonValueKind.False))
+                {
+                    BridgeConfig.SetHideSensitiveEnabled(hEl.GetBoolean());
+                }
                 return;
             }
             if (type == "server_restarting")

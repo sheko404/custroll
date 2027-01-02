@@ -136,12 +136,15 @@ public sealed class WindowsBridgeController : IDisposable
         bool foregroundOnly = false,
         int maxNodes = 320,
         int fgBudgetMs = 350,
-        int reuseIfFreshMs = 0)
+        int reuseIfFreshMs = 0,
+        bool? hideSensitive = null)
     {
+        bool hide = hideSensitive ?? BridgeConfig.GetHideSensitiveEnabled();
         var (w, h) = NativeWin32.GetPrimaryScreenSize();
         long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var cached = _lastSnapshot;
         if (reuseIfFreshMs > 0 && cached != null && !bumpGeneration && !full &&
+            hide == BridgeConfig.GetHideSensitiveEnabled() &&
             string.IsNullOrEmpty(filter) && (excludes == null || excludes.Count == 0) &&
             (nowMs - Interlocked.Read(ref _lastSnapshotMs)) <= reuseIfFreshMs)
         {
@@ -149,7 +152,7 @@ public sealed class WindowsBridgeController : IDisposable
             if (curSig == _lastWindowSig) return cached;
         }
 
-        var snap = UiTreeParser.ParseAllWindows(w, h, full, filter, excludes, foregroundOnly, maxNodes, fgBudgetMs);
+        var snap = UiTreeParser.ParseAllWindows(w, h, full, filter, excludes, foregroundOnly, maxNodes, fgBudgetMs, hide);
         if (snap.ScreenHash != _lastScreenHash)
         {
             _lastScreenHash = snap.ScreenHash;
@@ -374,12 +377,13 @@ public sealed class WindowsBridgeController : IDisposable
     private JsonObject CmdGetTree(JsonElement p)
     {
         var (w, h) = NativeWin32.GetPrimaryScreenSize();
-        var snap = CaptureSnapshot(OptBool(p, "full", false), OptString(p, "filter"), ParseExcludePackages(p), bumpGeneration: true);
+        bool hideSensitive = OptBool(p, "hide_sensitive", BridgeConfig.GetHideSensitiveEnabled());
+        var snap = CaptureSnapshot(OptBool(p, "full", false), OptString(p, "filter"), ParseExcludePackages(p), bumpGeneration: true, hideSensitive: hideSensitive);
         if (snap.Windows.Count == 0 && snap.Nodes.Count == 0)
             return ErrorJson("no_window", "No active window available.", "Retry or use GET /api/screenshot.");
 
         var nodesArr = new JsonArray();
-        foreach (var n in snap.Nodes) nodesArr.Add(n.ToJson());
+        foreach (var n in snap.Nodes) nodesArr.Add(n.ToJson(hideSensitive));
         var winsArr = new JsonArray();
         foreach (var win in snap.Windows) winsArr.Add(win.ToJson());
 
@@ -411,12 +415,13 @@ public sealed class WindowsBridgeController : IDisposable
     private JsonObject CmdScreen(JsonElement p)
     {
         var (w, h) = NativeWin32.GetPrimaryScreenSize();
-        var snap = CaptureSnapshot(OptBool(p, "full", false), OptString(p, "filter"), ParseExcludePackages(p), bumpGeneration: true);
+        bool hideSensitive = OptBool(p, "hide_sensitive", BridgeConfig.GetHideSensitiveEnabled());
+        var snap = CaptureSnapshot(OptBool(p, "full", false), OptString(p, "filter"), ParseExcludePackages(p), bumpGeneration: true, hideSensitive: hideSensitive);
         if (snap.Windows.Count == 0 && snap.Nodes.Count == 0)
             return ErrorJson("no_window", "No active window available.", "Retry or use GET /api/screenshot.");
 
         var nodesArr = new JsonArray();
-        foreach (var n in snap.Nodes) nodesArr.Add(n.ToJson());
+        foreach (var n in snap.Nodes) nodesArr.Add(n.ToJson(hideSensitive));
         var winsArr = new JsonArray();
         foreach (var win in snap.Windows) winsArr.Add(win.ToJson());
 
@@ -443,7 +448,7 @@ public sealed class WindowsBridgeController : IDisposable
             d["fallback_recommended"] = snap.FallbackRecommended;
             d["fallback_hint"] = "Foreground window has sparse accessibility nodes (canvas/game/remote app). Fall back to GET /api/screenshot and POST /api/tap.";
         }
-        if (snap.FocusedNode != null) d["focused_node"] = snap.FocusedNode.ToJson();
+        if (snap.FocusedNode != null) d["focused_node"] = snap.FocusedNode.ToJson(hideSensitive);
         return OkJson(d);
     }
 
@@ -454,7 +459,8 @@ public sealed class WindowsBridgeController : IDisposable
         bool exact = OptBool(p, "exact", false);
         var filter = OptString(p, "filter");
         var pkgFilter = OptString(p, "package").Trim().ToLowerInvariant();
-        var snap = CaptureSnapshot(filter: filter, excludes: ParseExcludePackages(p), bumpGeneration: true);
+        bool hideSensitive = OptBool(p, "hide_sensitive", BridgeConfig.GetHideSensitiveEnabled());
+        var snap = CaptureSnapshot(filter: filter, excludes: ParseExcludePackages(p), bumpGeneration: true, hideSensitive: hideSensitive);
 
         var matched = snap.Nodes.Where(n =>
         {
@@ -472,7 +478,7 @@ public sealed class WindowsBridgeController : IDisposable
           .ToList();
 
         var arr = new JsonArray();
-        foreach (var m in matched) arr.Add(m.ToJson());
+        foreach (var m in matched) arr.Add(m.ToJson(hideSensitive));
         return OkJson(new JsonObject
         {
             ["query"] = query,
@@ -681,11 +687,11 @@ public sealed class WindowsBridgeController : IDisposable
                         matched = true;
                     break;
                 case "notification":
-                    matchedNotice = NotificationStore.QueryNotifications(effectiveSince, pkgFilter, value, 1).FirstOrNull();
+                    matchedNotice = NotificationStore.QueryNotifications(effectiveSince, pkgFilter, value, 1, OptBool(p, "hide_sensitive", BridgeConfig.GetHideSensitiveEnabled())).FirstOrNull();
                     if (matchedNotice != null) { latestSnap = CaptureSnapshot(); matched = true; }
                     break;
                 case "toast":
-                    matchedNotice = NotificationStore.QueryToasts(effectiveSince, pkgFilter, value, 1).FirstOrNull();
+                    matchedNotice = NotificationStore.QueryToasts(effectiveSince, pkgFilter, value, 1, OptBool(p, "hide_sensitive", BridgeConfig.GetHideSensitiveEnabled())).FirstOrNull();
                     if (matchedNotice != null) { latestSnap = CaptureSnapshot(); matched = true; }
                     break;
                 default:
@@ -815,8 +821,9 @@ public sealed class WindowsBridgeController : IDisposable
 
     private JsonObject CmdScreenshot(JsonElement p)
     {
+        bool hideSensitive = OptBool(p, "hide_sensitive", BridgeConfig.GetHideSensitiveEnabled());
         var fgHwnd = NativeWin32.GetForegroundWindow();
-        if (fgHwnd != IntPtr.Zero)
+        if (hideSensitive && fgHwnd != IntPtr.Zero)
         {
             var fgProc = NativeWin32.GetProcessName(fgHwnd);
             var fgTitle = NativeWin32.GetWindowTitle(fgHwnd);
@@ -1981,7 +1988,8 @@ public sealed class WindowsBridgeController : IDisposable
 
     private JsonObject CmdNotifications(JsonElement p)
     {
-        var items = NotificationStore.QueryNotifications(OptLong(p, "since_ms", 0), OptString(p, "package"), OptString(p, "q"), OptInt(p, "limit", 50));
+        bool hideSensitive = OptBool(p, "hide_sensitive", BridgeConfig.GetHideSensitiveEnabled());
+        var items = NotificationStore.QueryNotifications(OptLong(p, "since_ms", 0), OptString(p, "package"), OptString(p, "q"), OptInt(p, "limit", 50), hideSensitive);
         var arr = new JsonArray();
         foreach (var i in items) arr.Add(NoticeToJson(i));
         return OkJson(new JsonObject { ["source"] = "uia_events", ["listener_enabled"] = _uiaSubscribed, ["count"] = arr.Count, ["notifications"] = arr });
@@ -1989,7 +1997,8 @@ public sealed class WindowsBridgeController : IDisposable
 
     private JsonObject CmdToasts(JsonElement p)
     {
-        var items = NotificationStore.QueryToasts(OptLong(p, "since_ms", 0), OptString(p, "package"), OptString(p, "q"), OptInt(p, "limit", 50));
+        bool hideSensitive = OptBool(p, "hide_sensitive", BridgeConfig.GetHideSensitiveEnabled());
+        var items = NotificationStore.QueryToasts(OptLong(p, "since_ms", 0), OptString(p, "package"), OptString(p, "q"), OptInt(p, "limit", 50), hideSensitive);
         var arr = new JsonArray();
         foreach (var i in items) arr.Add(NoticeToJson(i));
         return OkJson(new JsonObject { ["count"] = arr.Count, ["toasts"] = arr });

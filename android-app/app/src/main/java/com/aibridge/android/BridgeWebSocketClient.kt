@@ -237,6 +237,7 @@ class BridgeWebSocketClient(private val context: Context) {
                     put("screen_height", h)
                 }
                 ws.send(hello.toString())
+                AppSettingsManager.fetchSettings(context)
             }
 
             override fun onMessage(ws: WebSocket, text: String) {
@@ -254,6 +255,15 @@ class BridgeWebSocketClient(private val context: Context) {
                         "two_factor_cancel" -> {
                             val cid = peek.optString("challenge_id", "")
                             fastWorker.execute { TwoFactorManager.onCancelReceived(context, cid) }
+                            return
+                        }
+                        "settings_updated" -> {
+                            if (peek.has("auto_update_enabled")) {
+                                BridgeConfig.setAutoUpdateEnabled(context, peek.optBoolean("auto_update_enabled", true))
+                            }
+                            if (peek.has("hide_sensitive")) {
+                                BridgeConfig.setHideSensitiveEnabled(context, peek.optBoolean("hide_sensitive", true))
+                            }
                             return
                         }
                         "server_restarting" -> {

@@ -51,9 +51,10 @@ public static class NotificationStore
     private static readonly LinkedList<CapturedNotice> Notifications = new();
     private static readonly LinkedList<CapturedNotice> Toasts = new();
 
-    public static CapturedNotice? RecordToast(string packageName, string text, long? timestampMs = null)
+    public static CapturedNotice? RecordToast(string packageName, string text, long? timestampMs = null, bool? hideSensitive = null)
     {
-        var cleaned = RedactOtpText(packageName, text);
+        bool hide = hideSensitive ?? BridgeConfig.GetHideSensitiveEnabled();
+        var cleaned = hide ? RedactOtpText(packageName, text) : (text ?? "").Trim();
         if (cleaned.Length == 0) return null;
         var rec = new CapturedNotice(
             Id: Interlocked.Increment(ref _idSeq),
@@ -81,16 +82,28 @@ public static class NotificationStore
         long? timestampMs = null,
         string source = "uia_events",
         string key = "",
-        bool ongoing = false)
+        bool ongoing = false,
+        bool? hideSensitive = null)
     {
         var rawTitle = (title ?? "").Trim();
         var rawText = (text ?? "").Trim();
         var rawSub = (subText ?? "").Trim();
         if (rawTitle.Length == 0 && rawText.Length == 0 && rawSub.Length == 0) return null;
-        var combined = $"{rawTitle} {rawText} {rawSub}";
-        var ct = IsOtpLike(packageName, rawTitle) ? OtpPlaceholder : rawTitle;
-        var cx = RedactOtpText(packageName, rawText, combined);
-        var cs = RedactOtpText(packageName, rawSub, combined);
+        bool hide = hideSensitive ?? BridgeConfig.GetHideSensitiveEnabled();
+        string ct, cx, cs;
+        if (hide)
+        {
+            var combined = $"{rawTitle} {rawText} {rawSub}";
+            ct = IsOtpLike(packageName, rawTitle) ? OtpPlaceholder : rawTitle;
+            cx = RedactOtpText(packageName, rawText, combined);
+            cs = RedactOtpText(packageName, rawSub, combined);
+        }
+        else
+        {
+            ct = rawTitle;
+            cx = rawText;
+            cs = rawSub;
+        }
 
         var ts = timestampMs ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var rec = new CapturedNotice(
@@ -138,18 +151,45 @@ public static class NotificationStore
         return true;
     }
 
-    public static List<CapturedNotice> QueryToasts(long sinceMs = 0L, string pkgFilter = "", string query = "", int limit = 50)
+    private static CapturedNotice SanitizeForQuery(CapturedNotice rec, bool hideSensitive)
     {
-        var cap = Math.Clamp(limit, 1, MaxToasts);
-        lock (LockObj)
-            return Toasts.Where(n => MatchesFilter(n, sinceMs, pkgFilter, query)).Take(cap).ToList();
+        if (!hideSensitive) return rec;
+        if (rec.Kind == "toast")
+        {
+            var cleaned = RedactOtpText(rec.PackageName, rec.Text);
+            return cleaned == rec.Text ? rec : rec with { Text = cleaned };
+        }
+        var combined = $"{rec.Title} {rec.Text} {rec.SubText}";
+        var ct = IsOtpLike(rec.PackageName, rec.Title) ? OtpPlaceholder : rec.Title;
+        var cx = RedactOtpText(rec.PackageName, rec.Text, combined);
+        var cs = RedactOtpText(rec.PackageName, rec.SubText, combined);
+        return (ct == rec.Title && cx == rec.Text && cs == rec.SubText)
+            ? rec
+            : rec with { Title = ct, Text = cx, SubText = cs };
     }
 
-    public static List<CapturedNotice> QueryNotifications(long sinceMs = 0L, string pkgFilter = "", string query = "", int limit = 50)
+    public static List<CapturedNotice> QueryToasts(long sinceMs = 0L, string pkgFilter = "", string query = "", int limit = 50, bool? hideSensitive = null)
+    {
+        var cap = Math.Clamp(limit, 1, MaxToasts);
+        bool hide = hideSensitive ?? BridgeConfig.GetHideSensitiveEnabled();
+        lock (LockObj)
+            return Toasts
+                .Select(n => SanitizeForQuery(n, hide))
+                .Where(n => MatchesFilter(n, sinceMs, pkgFilter, query))
+                .Take(cap)
+                .ToList();
+    }
+
+    public static List<CapturedNotice> QueryNotifications(long sinceMs = 0L, string pkgFilter = "", string query = "", int limit = 50, bool? hideSensitive = null)
     {
         var cap = Math.Clamp(limit, 1, MaxNotifications);
+        bool hide = hideSensitive ?? BridgeConfig.GetHideSensitiveEnabled();
         lock (LockObj)
-            return Notifications.Where(n => MatchesFilter(n, sinceMs, pkgFilter, query)).Take(cap).ToList();
+            return Notifications
+                .Select(n => SanitizeForQuery(n, hide))
+                .Where(n => MatchesFilter(n, sinceMs, pkgFilter, query))
+                .Take(cap)
+                .ToList();
     }
 
     public static void ClearAll()

@@ -137,6 +137,8 @@ public sealed class SettingsForm : Form
     public TextBox PairingSecretTextBox { get; }
     public Button SaveServerUrlButton { get; }
     public CheckBox TwoFactorCheckBox { get; }
+    public CheckBox AutoUpdateCheckBox { get; }
+    public CheckBox HideSensitiveCheckBox { get; }
     public Button ManageApprovalsButton { get; }
     public Button ClearApprovalsButton { get; }
     public HotkeyPickerBox StopHotkeyTextBox { get; }
@@ -149,6 +151,7 @@ public sealed class SettingsForm : Form
     private readonly Action? _onServerUrlChanged;
     private readonly Action? _onDeviceForgotten;
     private readonly Func<string, (bool Ok, string Error)>? _onTryRegisterHotkey;
+    private bool _suppressSwitchSync;
     private static readonly HttpClient DeviceHttp = new() { Timeout = TimeSpan.FromSeconds(15) };
 
     public SettingsForm(
@@ -164,8 +167,8 @@ public sealed class SettingsForm : Form
         _onTryRegisterHotkey = onTryRegisterHotkey;
 
         Text = "Settings";
-        Size = new Size(460, 585);
-        MinimumSize = new Size(420, 555);
+        Size = new Size(460, 665);
+        MinimumSize = new Size(420, 635);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
@@ -286,6 +289,40 @@ public sealed class SettingsForm : Form
         {
             bool enabled = TwoFactorCheckBox.Checked;
             await TwoFactorManager.SyncSettingToServerAsync(enabled);
+        };
+
+        AutoUpdateCheckBox = new CheckBox
+        {
+            Text = "Auto update",
+            AccessibleName = "Auto update",
+            Checked = BridgeConfig.GetAutoUpdateEnabled(),
+            AutoSize = true,
+            Font = new Font("Segoe UI", 10.5f, FontStyle.Bold),
+            ForeColor = Color.FromArgb(248, 250, 252),
+            Location = new Point(0, 170),
+            Cursor = Cursors.Hand
+        };
+        AutoUpdateCheckBox.CheckedChanged += async (_, _) =>
+        {
+            if (_suppressSwitchSync) return;
+            await AppSettingsManager.SyncAutoUpdateAsync(AutoUpdateCheckBox.Checked);
+        };
+
+        HideSensitiveCheckBox = new CheckBox
+        {
+            Text = "Hide passwords and one-time codes from the agent",
+            AccessibleName = "Hide passwords and one-time codes from the agent",
+            Checked = BridgeConfig.GetHideSensitiveEnabled(),
+            AutoSize = true,
+            Font = new Font("Segoe UI", 10.5f, FontStyle.Bold),
+            ForeColor = Color.FromArgb(248, 250, 252),
+            Location = new Point(0, 204),
+            Cursor = Cursors.Hand
+        };
+        HideSensitiveCheckBox.CheckedChanged += async (_, _) =>
+        {
+            if (_suppressSwitchSync) return;
+            await AppSettingsManager.SyncHideSensitiveAsync(HideSensitiveCheckBox.Checked);
         };
 
         ManageApprovalsButton = new Button
@@ -504,6 +541,8 @@ public sealed class SettingsForm : Form
         bodyPanel.Controls.Add(PairingSecretTextBox);
         bodyPanel.Controls.Add(SaveServerUrlButton);
         bodyPanel.Controls.Add(TwoFactorCheckBox);
+        bodyPanel.Controls.Add(AutoUpdateCheckBox);
+        bodyPanel.Controls.Add(HideSensitiveCheckBox);
         bodyPanel.Controls.Add(ClearApprovalsButton);
         bodyPanel.Controls.Add(ManageApprovalsButton);
         bodyPanel.Controls.Add(hotkeyLabel);
@@ -532,13 +571,37 @@ public sealed class SettingsForm : Form
 
         if (!initialSavedApprovalsCount.HasValue)
         {
-            Shown += async (_, _) => await RefreshSavedApprovalsVisibilityAsync();
+            Shown += async (_, _) =>
+            {
+                await RefreshSavedApprovalsVisibilityAsync();
+                await RefreshAppSettingsFromServerAsync();
+            };
+        }
+    }
+
+    private async Task RefreshAppSettingsFromServerAsync()
+    {
+        var (ok, autoUpd, hideSens) = await AppSettingsManager.FetchSettingsAsync();
+        if (!IsDisposed && ok)
+        {
+            _suppressSwitchSync = true;
+            try
+            {
+                AutoUpdateCheckBox.Checked = autoUpd;
+                HideSensitiveCheckBox.Checked = hideSens;
+            }
+            finally
+            {
+                _suppressSwitchSync = false;
+            }
         }
     }
 
     private void RepositionButtons()
     {
-        int y = ClearApprovalsButton.Visible ? 230 : 180;
+        ClearApprovalsButton.Location = new Point(0, 242);
+        ManageApprovalsButton.Location = new Point(218, 242);
+        int y = ClearApprovalsButton.Visible ? 292 : 242;
         foreach (Control c in StopHotkeyTextBox.Parent?.Controls ?? new Control.ControlCollection(this))
         {
             if (c is Label l && l.Text == "Global Stop Hotkey")

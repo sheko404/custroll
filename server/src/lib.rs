@@ -1,3 +1,4 @@
+pub mod app_settings;
 pub mod audit_log;
 pub mod auth;
 pub mod boot_sentinel;
@@ -9,6 +10,7 @@ pub mod routes;
 pub mod self_updater;
 pub mod two_factor;
 
+use crate::app_settings::AppSettingsStore;
 use crate::audit_log::AuditLog;
 use crate::auth::{CodeStore, RateLimiter};
 use crate::call_scheduler::CallScheduler;
@@ -60,6 +62,7 @@ pub struct AppState {
     pub code_store: Arc<CodeStore>,
     pub rate_limiter: Arc<RateLimiter>,
     pub audit_log: Arc<AuditLog>,
+    pub app_settings: Arc<AppSettingsStore>,
     pub two_factor: Arc<TwoFactorManager>,
     pub hub: Arc<DeviceHub>,
     pub file_cache: Arc<FileRelayCache>,
@@ -94,11 +97,13 @@ impl AppState {
             .ok()
             .map(PathBuf::from)
             .unwrap_or_else(|| server_dir.join("two_factor.json"));
+        let app_settings_path = server_dir.join("app_settings.json");
         let static_dir = server_dir.join("static");
 
         let code_store = Arc::new(CodeStore::new(codes_path));
         let rate_limiter = Arc::new(RateLimiter::from_env());
         let audit_log = Arc::new(AuditLog::new(audit_path, None, None));
+        let app_settings = Arc::new(AppSettingsStore::new(app_settings_path));
         let two_factor = Arc::new(TwoFactorManager::new(tf_path, None));
         let hub = Arc::new(DeviceHub::new());
         let file_cache = Arc::new(FileRelayCache::new());
@@ -122,6 +127,7 @@ impl AppState {
             code_store,
             rate_limiter,
             audit_log,
+            app_settings,
             two_factor,
             hub,
             file_cache,

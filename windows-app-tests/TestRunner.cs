@@ -129,16 +129,24 @@ internal static class TestRunner
             Assert(NotificationStore.QueryNotifications(pkgFilter: "whatsapp", query: "Meeting").Count == 1, "filter");
             Assert(NotificationStore.QueryNotifications(sinceMs: 6800L, query: "*").Count == 1, "wildcard");
 
-            // Password field never emits plaintext value in JSON
+            // Password field redacts when hideSensitive=true (default) and passes through when hideSensitive=false
             var pwdNode = new IndexedNode(
                 Id: 1, Key: "app#pwd", WindowId: 1, WindowType: "application", PackageName: "app",
                 Layer: 1, Role: "Edit", Text: "SuperSecret123!", TextLength: 15, Desc: "Password",
                 Hint: "", ViewId: "pwd", Left: 0, Top: 0, Right: 100, Bottom: 30, Cx: 50, Cy: 15,
                 Clickable: true, Editable: true, Scrollable: false, MoreBelow: false, MoreAbove: false,
                 ItemCount: -1, Checked: false, Focused: true, IsPassword: true);
-            var pwdJson = pwdNode.ToJson().ToJsonString();
-            Assert(!pwdJson.Contains("SuperSecret123!"), "Password text must never be emitted");
-            Assert(pwdJson.Contains(UiTreeParser.PasswordPlaceholder), "Password placeholder must be emitted");
+            var pwdJsonHidden = pwdNode.ToJson(hideSensitive: true).ToJsonString();
+            Assert(!pwdJsonHidden.Contains("SuperSecret123!"), "Password text must never be emitted when hideSensitive=true");
+            Assert(pwdJsonHidden.Contains(UiTreeParser.PasswordPlaceholder), "Password placeholder must be emitted when hideSensitive=true");
+            var pwdJsonVisible = pwdNode.ToJson(hideSensitive: false).ToJsonString();
+            Assert(pwdJsonVisible.Contains("SuperSecret123!"), "Password text must be emitted when hideSensitive=false");
+
+            // OTP notification passes through when hideSensitive=false and is re-redacted on query when hideSensitive=true
+            var otpOpen = NotificationStore.RecordNotification("sms", "Bank", "Your OTP code is 991122", timestampMs: 7500L, hideSensitive: false);
+            Assert(otpOpen != null && otpOpen.Text == "Your OTP code is 991122", "OTP notification visible when hideSensitive=false");
+            Assert(NotificationStore.QueryNotifications(query: "991122", hideSensitive: false).Count == 1, "OTP query returns raw digits when hideSensitive=false");
+            Assert(NotificationStore.QueryNotifications(query: "991122", hideSensitive: true).Count == 0, "OTP query redacts previously stored OTP when hideSensitive=true");
 
             // Sensitive windows (password managers & credential prompts) pause tree reads
             Assert(UiTreeParser.IsSensitiveWindow("Bitwarden", "Bitwarden"), "Bitwarden detected");
@@ -317,7 +325,10 @@ internal static class TestRunner
                 {
                     try
                     {
-                        Assert(new BridgeConfigData().TwoFactorEnabled, "TwoFactorEnabled must default to true for security");
+                        var freshCfg = new BridgeConfigData();
+                        Assert(freshCfg.TwoFactorEnabled, "TwoFactorEnabled must default to true for security");
+                        Assert(freshCfg.AutoUpdateEnabled, "AutoUpdateEnabled must default to true");
+                        Assert(freshCfg.HideSensitiveEnabled, "HideSensitiveEnabled must default to true");
                         Assert(BridgeConfig.DefaultServerUrl == "", "DefaultServerUrl must not hardcode a private server");
                         Assert(BridgeConfig.GitHubRepo == "sheko404/custroll", "GitHubRepo configured");
                         Assert(BridgeConfig.NormalizeServerUrl("https://bridge.example.com/") == "wss://bridge.example.com", "normalize https");
@@ -348,6 +359,20 @@ internal static class TestRunner
                             sfEmpty.Show();
                             Assert(sfEmpty.Text == "Settings", $"Expected plain Settings title, got '{sfEmpty.Text}'");
                             Assert(sfEmpty.ServerUrlTextBox.AccessibleName == "Server URL", "Settings Server URL input");
+                            Assert(sfEmpty.AutoUpdateCheckBox.Text == "Auto update", "Auto update switch label");
+                            Assert(sfEmpty.HideSensitiveCheckBox.Text == "Hide passwords and one-time codes from the agent", "Hide sensitive switch label");
+                            var origAutoUpd = BridgeConfig.GetAutoUpdateEnabled();
+                            var origHideSens = BridgeConfig.GetHideSensitiveEnabled();
+                            sfEmpty.AutoUpdateCheckBox.Checked = false;
+                            Assert(!BridgeConfig.GetAutoUpdateEnabled(), "Auto update switch turns off cleanly without dialog");
+                            sfEmpty.AutoUpdateCheckBox.Checked = true;
+                            Assert(BridgeConfig.GetAutoUpdateEnabled(), "Auto update switch turns on cleanly");
+                            sfEmpty.HideSensitiveCheckBox.Checked = false;
+                            Assert(!BridgeConfig.GetHideSensitiveEnabled(), "Hide sensitive switch turns off cleanly without dialog");
+                            sfEmpty.HideSensitiveCheckBox.Checked = true;
+                            Assert(BridgeConfig.GetHideSensitiveEnabled(), "Hide sensitive switch turns on cleanly");
+                            BridgeConfig.SetAutoUpdateEnabled(origAutoUpd);
+                            BridgeConfig.SetHideSensitiveEnabled(origHideSens);
                             // Hotkey picker capture flow: Space -> combo -> Escape cancels; Space -> failing combo -> Enter keeps previous hotkey & shows error; valid combo commits
                             var origHk = sfEmpty.StopHotkeyTextBox.CommittedHotkey;
                             Assert(sfEmpty.StopHotkeyTextBox.HandlePickerKey(Keys.Space) && sfEmpty.StopHotkeyTextBox.IsCapturing, "Space starts hotkey capture");

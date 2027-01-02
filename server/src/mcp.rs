@@ -2,6 +2,7 @@
 //! Exposed at `/mcp` and `/mcp/`, stateless-compatible and session-aware,
 //! strictly isolated per authenticated 8-character owner_code.
 
+use crate::app_settings;
 use crate::call_scheduler::{parse_schedule_delay, ScheduleCallArgs};
 use crate::file_cache::{max_file_size_bytes, max_file_size_label};
 use crate::two_factor::{attach_grant_if_timed, TimedGrant};
@@ -441,16 +442,51 @@ async fn call_tool(
     args: &Value,
 ) -> Result<Vec<Value>, String> {
     let dev_id = s_opt(args, "device_id");
-    let send = |cmd: &'static str, params: Value, timeout: f64| {
+    let send = |cmd: &'static str, mut params: Value, timeout: f64| {
         let hub = Arc::clone(&state.hub);
+        let code_store = Arc::clone(&state.code_store);
+        let app_settings = Arc::clone(&state.app_settings);
         let owner = owner_code.to_string();
         let did = dev_id.map(|s| s.to_string());
         let ag = agent_name.to_string();
         let grant = timed_grant.cloned();
         async move {
-            hub.send_command(&owner, cmd, params, did.as_deref(), timeout, &ag, grant.as_ref())
+            let sensitive_cmd = matches!(
+                cmd,
+                "screen"
+                    | "get_tree"
+                    | "find"
+                    | "state"
+                    | "screenshot"
+                    | "notifications"
+                    | "toasts"
+                    | "wait"
+                    | "scroll_until"
+            );
+            let hide_sensitive = if sensitive_cmd {
+                let resolved_dev = if let Some(td) = did.as_deref().filter(|s| !s.is_empty()) {
+                    td.to_string()
+                } else if let Ok(s) = hub.resolve_session_handle(&owner, None).await {
+                    s.device_id
+                } else {
+                    code_store.get_device_id_for_code(&owner)
+                };
+                let hs = app_settings.is_hide_sensitive(&resolved_dev);
+                if let Some(obj) = params.as_object_mut() {
+                    obj.insert("hide_sensitive".to_string(), json!(hs));
+                }
+                Some(hs)
+            } else {
+                None
+            };
+            let mut val = hub
+                .send_command(&owner, cmd, params, did.as_deref(), timeout, &ag, grant.as_ref())
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            if let Some(hs) = hide_sensitive {
+                app_settings::sanitize_device_response(cmd, &mut val, hs);
+            }
+            Ok(val)
         }
     };
 

@@ -15,6 +15,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.google.android.material.textfield.TextInputEditText
 import okhttp3.OkHttpClient
@@ -29,6 +30,8 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var pairingSecretInput: TextInputEditText
     private lateinit var saveServerUrlBtn: MaterialButton
     private lateinit var twoFactorCheckBox: CheckBox
+    private lateinit var hideSensitiveSwitch: MaterialSwitch
+    private lateinit var autoUpdateSwitch: MaterialSwitch
     private lateinit var manageApprovalsBtn: MaterialButton
     private lateinit var clearApprovalsBtn: MaterialButton
     private lateinit var viewAuditLogBtn: MaterialButton
@@ -45,6 +48,7 @@ class SettingsActivity : AppCompatActivity() {
     private val bgExecutor = Executors.newSingleThreadExecutor()
     private var pendingUpdateInfo: UpdateInfo? = null
     private var activeUpdateDialog: AlertDialog? = null
+    private var suppressSwitchSync: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -62,6 +66,8 @@ class SettingsActivity : AppCompatActivity() {
         pairingSecretInput = findViewById(R.id.pairingSecretInput)
         saveServerUrlBtn = findViewById(R.id.saveServerUrlBtn)
         twoFactorCheckBox = findViewById(R.id.twoFactorCheckBox)
+        hideSensitiveSwitch = findViewById(R.id.hideSensitiveSwitch)
+        autoUpdateSwitch = findViewById(R.id.autoUpdateSwitch)
         manageApprovalsBtn = findViewById(R.id.manageApprovalsBtn)
         clearApprovalsBtn = findViewById(R.id.clearApprovalsBtn)
         viewAuditLogBtn = findViewById(R.id.viewAuditLogBtn)
@@ -120,6 +126,18 @@ class SettingsActivity : AppCompatActivity() {
                     Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                 }
             }
+        }
+
+        hideSensitiveSwitch.isChecked = BridgeConfig.isHideSensitiveEnabled(this)
+        hideSensitiveSwitch.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressSwitchSync) return@setOnCheckedChangeListener
+            AppSettingsManager.syncHideSensitive(this, isChecked)
+        }
+
+        autoUpdateSwitch.isChecked = BridgeConfig.isAutoUpdateEnabled(this)
+        autoUpdateSwitch.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressSwitchSync) return@setOnCheckedChangeListener
+            AppSettingsManager.syncAutoUpdate(this, isChecked)
         }
 
         manageApprovalsBtn.setOnClickListener {
@@ -187,6 +205,23 @@ class SettingsActivity : AppCompatActivity() {
         super.onResume()
         refreshKeepAliveVisibility()
         refreshSavedApprovalsVisibility()
+        refreshAppSettingsFromServer()
+    }
+
+    private fun refreshAppSettingsFromServer() {
+        AppSettingsManager.fetchSettings(this) { ok, autoUpd, hideSens ->
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed && ok) {
+                    suppressSwitchSync = true
+                    try {
+                        autoUpdateSwitch.isChecked = autoUpd
+                        hideSensitiveSwitch.isChecked = hideSens
+                    } finally {
+                        suppressSwitchSync = false
+                    }
+                }
+            }
+        }
     }
 
     override fun onDestroy() {

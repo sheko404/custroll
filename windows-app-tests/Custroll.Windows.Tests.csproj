@@ -23,6 +23,7 @@
     <Compile Include="..\windows-app\BridgeWebSocketClient.cs" />
     <Compile Include="..\windows-app\WindowsUpdateChecker.cs" />
     <Compile Include="..\windows-app\TwoFactorManager.cs" />
+    <Compile Include="..\windows-app\AppSettingsManager.cs" />
     <Compile Include="..\windows-app\SettingsForm.cs" />
     <Compile Include="..\windows-app\FirstUseForm.cs" />
     <Compile Include="..\windows-app\AllowDurationDialog.cs" />

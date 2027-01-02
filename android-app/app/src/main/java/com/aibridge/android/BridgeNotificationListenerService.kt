@@ -32,7 +32,8 @@ class BridgeNotificationListenerService : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
-        val rec = toCapturedNotice(sbn) ?: return
+        val hideSensitive = BridgeConfig.isHideSensitiveEnabled(this)
+        val rec = toCapturedNotice(sbn, hideSensitive) ?: return
         NotificationStore.recordNotification(
             packageName = rec.packageName,
             title = rec.title,
@@ -41,20 +42,21 @@ class BridgeNotificationListenerService : NotificationListenerService() {
             timestampMs = rec.timestampMs,
             source = "notification_listener",
             key = rec.key,
-            ongoing = rec.ongoing
+            ongoing = rec.ongoing,
+            hideSensitive = hideSensitive
         )
     }
 
-    fun getActiveNotices(): List<CapturedNotice> {
+    fun getActiveNotices(hideSensitive: Boolean = BridgeConfig.isHideSensitiveEnabled(this)): List<CapturedNotice> {
         val list = try {
             activeNotifications ?: emptyArray()
         } catch (_: Exception) {
             emptyArray()
         }
-        return list.mapNotNull { toCapturedNotice(it) }
+        return list.mapNotNull { toCapturedNotice(it, hideSensitive) }
     }
 
-    private fun toCapturedNotice(sbn: StatusBarNotification): CapturedNotice? {
+    private fun toCapturedNotice(sbn: StatusBarNotification, hideSensitive: Boolean): CapturedNotice? {
         val extras = sbn.notification?.extras ?: return null
         val title = AccessibilityTreeParser.cleanText(extras.getCharSequence(Notification.EXTRA_TITLE))
         val bigText = AccessibilityTreeParser.cleanText(extras.getCharSequence(Notification.EXTRA_BIG_TEXT))
@@ -65,9 +67,9 @@ class BridgeNotificationListenerService : NotificationListenerService() {
         if (title.isEmpty() && text.isEmpty() && subText.isEmpty()) return null
         val pkg = sbn.packageName ?: "unknown"
         val combined = "$title $text $subText"
-        val safeTitle = if (NotificationStore.isOtpLike(pkg, title)) NotificationStore.OTP_PLACEHOLDER else title
-        val safeText = NotificationStore.redactOtpText(pkg, text, combined)
-        val safeSub = NotificationStore.redactOtpText(pkg, subText, combined)
+        val safeTitle = if (hideSensitive && NotificationStore.isOtpLike(pkg, title)) NotificationStore.OTP_PLACEHOLDER else title
+        val safeText = if (hideSensitive) NotificationStore.redactOtpText(pkg, text, combined) else text
+        val safeSub = if (hideSensitive) NotificationStore.redactOtpText(pkg, subText, combined) else subText
         return CapturedNotice(
             id = sbn.id.toLong(),
             kind = "notification",

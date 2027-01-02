@@ -13,6 +13,8 @@ public sealed class BridgeConfigData
     public string DeviceName { get; set; } = "";
     // Enabled by default for security on first use; user can optionally disable in Settings
     public bool TwoFactorEnabled { get; set; } = true;
+    public bool AutoUpdateEnabled { get; set; } = true;
+    public bool HideSensitiveEnabled { get; set; } = true;
     public bool SetupDone { get; set; } = false;
     public string StopHotkey { get; set; } = "Ctrl+Shift+Escape";
     public string LastSeenServerUpdateId { get; set; } = "";
@@ -306,6 +308,38 @@ public static class BridgeConfig
         lock (FileLock)
         {
             _data.TwoFactorEnabled = enabled;
+            SaveInternal();
+        }
+        NotifyListeners();
+    }
+
+    public static bool GetAutoUpdateEnabled()
+    {
+        lock (FileLock) return _data.AutoUpdateEnabled;
+    }
+
+    public static void SetAutoUpdateEnabled(bool enabled)
+    {
+        lock (FileLock)
+        {
+            if (_data.AutoUpdateEnabled == enabled) return;
+            _data.AutoUpdateEnabled = enabled;
+            SaveInternal();
+        }
+        NotifyListeners();
+    }
+
+    public static bool GetHideSensitiveEnabled()
+    {
+        lock (FileLock) return _data.HideSensitiveEnabled;
+    }
+
+    public static void SetHideSensitiveEnabled(bool enabled)
+    {
+        lock (FileLock)
+        {
+            if (_data.HideSensitiveEnabled == enabled) return;
+            _data.HideSensitiveEnabled = enabled;
             SaveInternal();
         }
         NotifyListeners();

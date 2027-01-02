@@ -70,8 +70,9 @@ public sealed record IndexedNode(
     string DefaultAction = ""
 )
 {
-    public JsonObject ToJson()
+    public JsonObject ToJson(bool? hideSensitive = null)
     {
+        bool redactPwd = IsPassword && (hideSensitive ?? BridgeConfig.GetHideSensitiveEnabled());
         var o = new JsonObject
         {
             ["id"] = Id,
@@ -81,8 +82,8 @@ public sealed record IndexedNode(
             ["package"] = PackageName,
             ["layer"] = Layer,
             ["role"] = Role,
-            ["text"] = IsPassword ? UiTreeParser.PasswordPlaceholder : Text,
-            ["text_length"] = IsPassword ? 0 : TextLength,
+            ["text"] = redactPwd ? UiTreeParser.PasswordPlaceholder : Text,
+            ["text_length"] = redactPwd ? 0 : TextLength,
             ["desc"] = Desc,
             ["bounds"] = new JsonArray(Left, Top, Right, Bottom),
             ["cx"] = Cx,
@@ -189,8 +190,10 @@ public static class UiTreeParser
         HashSet<string>? excludePackages = null,
         bool foregroundOnly = false,
         int maxNodes = 320,
-        int fgBudgetMs = 350)
+        int fgBudgetMs = 350,
+        bool? hideSensitive = null)
     {
+        bool hide = hideSensitive ?? BridgeConfig.GetHideSensitiveEnabled();
         excludePackages ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var filterMode = (filter ?? "").Trim().ToLowerInvariant();
         int maxTextLen = full ? 32000 : 4000;
@@ -231,7 +234,7 @@ public static class UiTreeParser
                     IntPtr.Zero, 0, "application", "explorer", 1, screenW, screenH,
                     maxTextLen, filterMode, skipOutput: false, isFgAppWindow: true,
                     seenBounds, keyOcc, hashParts, appHashParts, pkgSb,
-                    outNodes, ref counter);
+                    outNodes, ref counter, hideSensitive: hide);
 
                 if (added == 0)
                 {
@@ -242,7 +245,7 @@ public static class UiTreeParser
                             root, 0, "application", "explorer", 1, screenW, screenH,
                             maxTextLen, filterMode, skipOutput: false, isFgAppWindow: true,
                             seenBounds, keyOcc, hashParts, appHashParts, pkgSb,
-                            outNodes, ref counter, "0", 0
+                            outNodes, ref counter, "0", 0, hide
                         );
                     }
                 }
@@ -250,10 +253,10 @@ public static class UiTreeParser
             catch { }
         }
 
-        // Pause tree reads while a password manager or system credential prompt is in front
+        // Pause tree reads while a password manager or system credential prompt is in front (when hideSensitive is on)
         var fgWinInfo = topWindows.FirstOrDefault(w => w.Hwnd == fgHwnd);
         string fgTitleDetected = fgWinInfo?.Title ?? "";
-        if (IsSensitiveWindow(fgPkgDetected, fgTitleDetected))
+        if (hide && IsSensitiveWindow(fgPkgDetected, fgTitleDetected))
         {
             string reason = $"Tree reads paused while password manager or credential prompt ({fgPkgDetected}) is in front.";
             return new ScreenSnapshot(
@@ -336,7 +339,8 @@ public static class UiTreeParser
                         counter: ref counter,
                         maxNodes: maxNodes,
                         budgetMs: winBudget,
-                        readDocTextPattern: full
+                        readDocTextPattern: full,
+                        hideSensitive: hide
                     );
 
                     // Fallback to managed UIA2 only if native COM UIA3+MSAA yielded 0 nodes on foreground window
@@ -365,7 +369,8 @@ public static class UiTreeParser
                                 outNodes: outNodes,
                                 counter: ref counter,
                                 path: "0",
-                                depth: 0
+                                depth: 0,
+                                hideSensitive: hide
                             );
                         }
                     }
@@ -496,7 +501,8 @@ public static class UiTreeParser
         List<IndexedNode> outNodes,
         ref int counter,
         string path,
-        int depth)
+        int depth,
+        bool hideSensitive = true)
     {
         if (depth > 18 || outNodes.Count >= 400) return;
 
@@ -545,7 +551,7 @@ public static class UiTreeParser
             if (el.TryGetCurrentPattern(ValuePattern.Pattern, out var vpObj) && vpObj is ValuePattern vp)
             {
                 editable = !vp.Current.IsReadOnly && isEnabled && (role is "Edit" or "Document" or "ComboBox");
-                valueText = isPassword ? PasswordPlaceholder : CleanText(vp.Current.Value);
+                valueText = (isPassword && hideSensitive) ? PasswordPlaceholder : CleanText(vp.Current.Value);
             }
         }
         catch { }
@@ -599,10 +605,11 @@ public static class UiTreeParser
         }
         catch { }
 
-        string rawText = isPassword ? PasswordPlaceholder : (!string.IsNullOrEmpty(valueText) ? valueText : name);
+        bool maskPwd = isPassword && hideSensitive;
+        string rawText = maskPwd ? PasswordPlaceholder : (!string.IsNullOrEmpty(valueText) ? valueText : name);
         string rawDesc = (!string.IsNullOrEmpty(valueText) && !string.IsNullOrEmpty(name) && name != valueText) ? name : helpText;
         string hint = (editable && string.IsNullOrEmpty(valueText) && !string.IsNullOrEmpty(name)) ? name : "";
-        if (!isPassword && editable && string.IsNullOrEmpty(valueText)) rawText = "";
+        if (!maskPwd && editable && string.IsNullOrEmpty(valueText)) rawText = "";
 
         bool isInteractive = clickable || editable || scrollable || isFocused;
         bool meaningful = inScreen && (!string.IsNullOrEmpty(rawText) || !string.IsNullOrEmpty(rawDesc) || !string.IsNullOrEmpty(hint) || isInteractive);
@@ -678,7 +685,7 @@ public static class UiTreeParser
                     child, windowId, windowType, pkg, layer, screenW, screenH,
                     maxTextLen, filterMode, skipOutput, isFgAppWindow, seenBounds,
                     keyOcc, hashParts, appHashParts, pkgHashParts, outNodes,
-                    ref counter, $"{path}.{idx}", depth + 1
+                    ref counter, $"{path}.{idx}", depth + 1, hideSensitive
                 );
                 child = walker.GetNextSibling(child);
                 idx++;

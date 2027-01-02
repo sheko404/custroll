@@ -217,11 +217,12 @@ class BridgeAccessibilityService : AccessibilityService() {
         full: Boolean = false,
         filter: String = "",
         excludePackages: Set<String> = emptySet(),
-        bumpGeneration: Boolean = false
+        bumpGeneration: Boolean = false,
+        hideSensitive: Boolean = BridgeConfig.isHideSensitiveEnabled(this)
     ): ScreenSnapshot {
         val (w, h) = getScreenSize()
         val snap = AccessibilityTreeParser.parseAllWindows(
-            windows, rootInActiveWindow, w, h, full, filter, excludePackages
+            windows, rootInActiveWindow, w, h, full, filter, excludePackages, hideSensitive
         )
         if (snap.screenHash != lastScreenHash) {
             lastScreenHash = snap.screenHash
@@ -480,7 +481,8 @@ class BridgeAccessibilityService : AccessibilityService() {
         val full = params.optBoolean("full", false)
         val filter = params.optString("filter", "")
         val excludes = parseExcludePackages(params)
-        val snap = captureSnapshot(full = full, filter = filter, excludePackages = excludes, bumpGeneration = true)
+        val hideSensitive = params.optBoolean("hide_sensitive", BridgeConfig.isHideSensitiveEnabled(this))
+        val snap = captureSnapshot(full = full, filter = filter, excludePackages = excludes, bumpGeneration = true, hideSensitive = hideSensitive)
         if (snap.windows.isEmpty() && snap.nodes.isEmpty()) {
             return errorJson(
                 "no_window",
@@ -489,7 +491,7 @@ class BridgeAccessibilityService : AccessibilityService() {
             )
         }
         val nodesArr = JSONArray()
-        for (n in snap.nodes) nodesArr.put(n.toJson())
+        for (n in snap.nodes) nodesArr.put(n.toJson(hideSensitive))
         val winsArr = JSONArray()
         for (win in snap.windows) winsArr.put(win.toJson())
 
@@ -514,7 +516,8 @@ class BridgeAccessibilityService : AccessibilityService() {
         val full = params.optBoolean("full", false)
         val filter = params.optString("filter", "")
         val excludes = parseExcludePackages(params)
-        val snap = captureSnapshot(full = full, filter = filter, excludePackages = excludes, bumpGeneration = true)
+        val hideSensitive = params.optBoolean("hide_sensitive", BridgeConfig.isHideSensitiveEnabled(this))
+        val snap = captureSnapshot(full = full, filter = filter, excludePackages = excludes, bumpGeneration = true, hideSensitive = hideSensitive)
         if (snap.windows.isEmpty() && snap.nodes.isEmpty()) {
             return errorJson(
                 "no_window",
@@ -526,7 +529,7 @@ class BridgeAccessibilityService : AccessibilityService() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
 
         val nodesArr = JSONArray()
-        for (n in snap.nodes) nodesArr.put(n.toJson())
+        for (n in snap.nodes) nodesArr.put(n.toJson(hideSensitive))
         val winsArr = JSONArray()
         for (win in snap.windows) winsArr.put(win.toJson())
 
@@ -543,7 +546,7 @@ class BridgeAccessibilityService : AccessibilityService() {
             put("screen_version", screenVersion.get())
             put("tree_generation", treeGeneration.get())
             if (snap.focusedNode != null) {
-                put("focused_node", snap.focusedNode.toJson())
+                put("focused_node", snap.focusedNode.toJson(hideSensitive))
             }
             put("windows", winsArr)
             put("nodes", nodesArr)
@@ -556,10 +559,11 @@ class BridgeAccessibilityService : AccessibilityService() {
         val filter = params.optString("filter", "")
         val pkgFilter = params.optString("package", "").trim().lowercase()
         val excludes = parseExcludePackages(params)
+        val hideSensitive = params.optBoolean("hide_sensitive", BridgeConfig.isHideSensitiveEnabled(this))
         if (query.isEmpty()) {
             return errorJson("invalid_params", "'text' query parameter is required.")
         }
-        val snap = captureSnapshot(filter = filter, excludePackages = excludes, bumpGeneration = true)
+        val snap = captureSnapshot(filter = filter, excludePackages = excludes, bumpGeneration = true, hideSensitive = hideSensitive)
         val matched = snap.nodes.filter { n ->
             val pkgOk = pkgFilter.isEmpty() || n.packageName.lowercase() == pkgFilter || n.packageName.lowercase().contains(pkgFilter)
             val textOk = if (exact) {
@@ -583,7 +587,7 @@ class BridgeAccessibilityService : AccessibilityService() {
         val ranked = matched.sortedWith(compareBy<IndexedNode> { rankScore(it) }.thenBy { it.id })
 
         val arr = JSONArray()
-        for (m in ranked) arr.put(m.toJson())
+        for (m in ranked) arr.put(m.toJson(hideSensitive))
         return okJson(JSONObject().apply {
             put("query", query)
             put("exact", exact)
@@ -772,25 +776,27 @@ class BridgeAccessibilityService : AccessibilityService() {
                     }
                 }
                 "notification" -> {
+                    val hideSensitive = params.optBoolean("hide_sensitive", BridgeConfig.isHideSensitiveEnabled(this))
                     val listener = BridgeNotificationListenerService.instance
                     val found = if (listener != null) {
                         NotificationStore.mergeActiveAndRecent(
-                            listener.getActiveNotices(), effectiveSinceMs, pkgFilter, value, 1
+                            listener.getActiveNotices(hideSensitive), effectiveSinceMs, pkgFilter, value, 1, hideSensitive
                         ).firstOrNull()
                     } else {
-                        NotificationStore.queryNotifications(effectiveSinceMs, pkgFilter, value, 1).firstOrNull()
+                        NotificationStore.queryNotifications(effectiveSinceMs, pkgFilter, value, 1, hideSensitive).firstOrNull()
                     }
                     if (found != null) {
                         matchedNotice = found
-                        latestSnap = captureSnapshot()
+                        latestSnap = captureSnapshot(hideSensitive = hideSensitive)
                         matched = true
                     }
                 }
                 "toast" -> {
-                    val found = NotificationStore.queryToasts(effectiveSinceMs, pkgFilter, value, 1).firstOrNull()
+                    val hideSensitive = params.optBoolean("hide_sensitive", BridgeConfig.isHideSensitiveEnabled(this))
+                    val found = NotificationStore.queryToasts(effectiveSinceMs, pkgFilter, value, 1, hideSensitive).firstOrNull()
                     if (found != null) {
                         matchedNotice = found
-                        latestSnap = captureSnapshot()
+                        latestSnap = captureSnapshot(hideSensitive = hideSensitive)
                         matched = true
                     }
                 }
@@ -977,8 +983,9 @@ class BridgeAccessibilityService : AccessibilityService() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return errorJson("unsupported", "Native screenshot requires Android 11 (API 30) or higher.")
         }
+        val hideSensitive = params.optBoolean("hide_sensitive", BridgeConfig.isHideSensitiveEnabled(this))
         val fgPkg = AccessibilityTreeParser.getForegroundPackage(windows, rootInActiveWindow)
-        if (AccessibilityTreeParser.isSensitiveForeground(fgPkg)) {
+        if (hideSensitive && AccessibilityTreeParser.isSensitiveForeground(fgPkg)) {
             return errorJson("blocked", "Screenshots are paused while a password manager or credential prompt ($fgPkg) is in front.")
         }
         val quality = params.optInt("quality", 75).coerceIn(10, 100)
@@ -2839,12 +2846,13 @@ class BridgeAccessibilityService : AccessibilityService() {
         val query = params.optString("q", "").trim()
         val sinceMs = params.optLong("since_ms", 0L)
         val limit = params.optInt("limit", 50).coerceIn(1, 100)
+        val hideSensitive = params.optBoolean("hide_sensitive", BridgeConfig.isHideSensitiveEnabled(this))
 
         val listener = BridgeNotificationListenerService.instance
         val items = if (listener != null) {
-            NotificationStore.mergeActiveAndRecent(listener.getActiveNotices(), sinceMs, pkgFilter, query, limit)
+            NotificationStore.mergeActiveAndRecent(listener.getActiveNotices(hideSensitive), sinceMs, pkgFilter, query, limit, hideSensitive)
         } else {
-            NotificationStore.queryNotifications(sinceMs, pkgFilter, query, limit)
+            NotificationStore.queryNotifications(sinceMs, pkgFilter, query, limit, hideSensitive)
         }
         val arr = JSONArray()
         for (item in items) arr.put(noticeToJson(item))
@@ -2861,7 +2869,8 @@ class BridgeAccessibilityService : AccessibilityService() {
         val query = params.optString("q", "").trim()
         val sinceMs = params.optLong("since_ms", 0L)
         val limit = params.optInt("limit", 50).coerceIn(1, 50)
-        val items = NotificationStore.queryToasts(sinceMs, pkgFilter, query, limit)
+        val hideSensitive = params.optBoolean("hide_sensitive", BridgeConfig.isHideSensitiveEnabled(this))
+        val items = NotificationStore.queryToasts(sinceMs, pkgFilter, query, limit, hideSensitive)
         val arr = JSONArray()
         for (item in items) arr.put(noticeToJson(item))
         return okJson(JSONObject().apply {

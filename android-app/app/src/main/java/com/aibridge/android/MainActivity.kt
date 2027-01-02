@@ -143,9 +143,25 @@ class MainActivity : AppCompatActivity() {
         // If launched from an update notification, route straight to SettingsActivity
         if (intent.getBooleanExtra(UpdateChecker.EXTRA_TRIGGER_UPDATE, false)) {
             openSettingsActivity(triggerUpdate = true)
-        } else {
-            // Silently check for updates in background and post notification if newer version exists
-            bgExecutor.execute { UpdateChecker.checkAndNotify(this) }
+        } else if (BridgeConfig.isAutoUpdateEnabled(this)) {
+            // Auto update is ON: check in background; if install permission is granted, download & launch installer automatically
+            bgExecutor.execute {
+                val info = UpdateChecker.checkAndNotify(this) ?: return@execute
+                if (!BridgeConfig.isAutoUpdateEnabled(this) || BridgeConfig.isAgentControlling) return@execute
+                if (packageManager.canRequestPackageInstalls()) {
+                    val installIntent = UpdateChecker.downloadApkForInstall(this, info)
+                    if (installIntent != null) {
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed && BridgeConfig.isAutoUpdateEnabled(this)) {
+                                try {
+                                    startActivity(installIntent)
+                                } catch (_: Exception) {
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

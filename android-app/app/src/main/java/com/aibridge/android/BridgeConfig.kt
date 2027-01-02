@@ -18,11 +18,22 @@ object BridgeConfig {
     private const val KEY_DEVICE_NAME = "device_name"
     private const val KEY_SETUP_DONE = "setup_done"
     private const val KEY_TWO_FACTOR = "two_factor_enabled"
+    private const val KEY_AUTO_UPDATE = "auto_update_enabled"
+    private const val KEY_HIDE_SENSITIVE = "hide_sensitive_enabled"
     private const val KEY_WANT_CONNECTED = "want_connected"
     private const val KEY_LAST_SERVER_UPDATE_ID = "last_server_update_id"
 
     val DEFAULT_SERVER_URL: String = BuildConfig.DEFAULT_SERVER_URL.trim()
     val GITHUB_REPO: String = BuildConfig.GITHUB_REPO.trim().ifEmpty { "sheko404/custroll" }
+
+    @Volatile
+    var hideSensitiveEnabled: Boolean = true
+
+    fun init(ctx: Context) {
+        val hide = isHideSensitiveEnabled(ctx)
+        hideSensitiveEnabled = hide
+        NotificationStore.hideSensitive = hide
+    }
 
     @Volatile
     var connectionStatus: String = "Disconnected"
@@ -189,6 +200,35 @@ object BridgeConfig {
     fun setTwoFactorEnabled(ctx: Context, enabled: Boolean) {
         val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         sp.edit().putBoolean(KEY_TWO_FACTOR, enabled).apply()
+        notifyListeners()
+    }
+
+    fun isAutoUpdateEnabled(ctx: Context): Boolean {
+        val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return sp.getBoolean(KEY_AUTO_UPDATE, true)
+    }
+
+    fun setAutoUpdateEnabled(ctx: Context, enabled: Boolean) {
+        val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (sp.getBoolean(KEY_AUTO_UPDATE, true) == enabled && sp.contains(KEY_AUTO_UPDATE)) return
+        sp.edit().putBoolean(KEY_AUTO_UPDATE, enabled).apply()
+        notifyListeners()
+    }
+
+    fun isHideSensitiveEnabled(ctx: Context): Boolean {
+        val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val v = sp.getBoolean(KEY_HIDE_SENSITIVE, true)
+        hideSensitiveEnabled = v
+        NotificationStore.hideSensitive = v
+        return v
+    }
+
+    fun setHideSensitiveEnabled(ctx: Context, enabled: Boolean) {
+        val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        hideSensitiveEnabled = enabled
+        NotificationStore.hideSensitive = enabled
+        if (sp.getBoolean(KEY_HIDE_SENSITIVE, true) == enabled && sp.contains(KEY_HIDE_SENSITIVE)) return
+        sp.edit().putBoolean(KEY_HIDE_SENSITIVE, enabled).apply()
         notifyListeners()
     }
 

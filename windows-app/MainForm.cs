@@ -56,6 +56,7 @@ public sealed class MainForm : Form
     private readonly System.Windows.Forms.Timer _bgUpdateTimer;
     private WindowsUpdateInfo? _pendingUpdate;
     private long _lastNotifiedUpdateCode;
+    private bool _autoUpdating;
     private TrayBalloonAction _lastBalloonAction = TrayBalloonAction.None;
 
     public MainForm()
@@ -707,13 +708,44 @@ public sealed class MainForm : Form
 
     private async Task CheckForUpdatesSilentlyAsync()
     {
+        if (!BridgeConfig.GetAutoUpdateEnabled() || _autoUpdating)
+            return;
         try
         {
             var info = await WindowsUpdateChecker.CheckForUpdateAsync();
-            if (info == null || IsDisposed) return;
+            if (info == null || IsDisposed || !BridgeConfig.GetAutoUpdateEnabled()) return;
             _pendingUpdate = info;
             _updateBannerBtn.Text = $"Update Available (v{info.VersionName})";
             _updateBannerWrap.Visible = true;
+
+            // When Auto update is ON and no agent is actively controlling this PC,
+            // automatically download, verify, and self-replace with the new version.
+            if (!BridgeConfig.IsAgentControlling)
+            {
+                _autoUpdating = true;
+                try
+                {
+                    var downloadedPath = await WindowsUpdateChecker.DownloadUpdateAsync(info, (_, _, _, _) => { });
+                    if (!IsDisposed && BridgeConfig.GetAutoUpdateEnabled() && !BridgeConfig.IsAgentControlling)
+                    {
+                        WindowsUpdateChecker.LaunchSelfReplaceAndExit(downloadedPath, () =>
+                        {
+                            _wsClient.Stop();
+                            if (_trayIcon != null) _trayIcon.Visible = false;
+                        });
+                        return;
+                    }
+                    try { if (File.Exists(downloadedPath)) File.Delete(downloadedPath); } catch { }
+                }
+                catch
+                {
+                    // Fall back to banner + tray notification if auto-download/install fails
+                }
+                finally
+                {
+                    _autoUpdating = false;
+                }
+            }
 
             // Notify once per newly discovered version (works whether connected, disconnected, or in tray)
             if (info.VersionCode > _lastNotifiedUpdateCode)
